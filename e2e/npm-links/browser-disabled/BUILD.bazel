@@ -1,0 +1,45 @@
+load("@aspect_rules_esbuild//esbuild:defs.bzl", "esbuild")
+load("@aspect_rules_js//js:defs.bzl", "js_library")
+load("@aspect_rules_js//npm:defs.bzl", "npm_package")
+load("@bazel_skylib//rules:build_test.bzl", "build_test")
+load("@bazel_skylib//rules:write_file.bzl", "write_file")
+
+# A named + linked library whose package.json disables a module in browser
+# bundles: https://esbuild.github.io/api/#browser-field
+npm_package(
+    name = "npm_package",
+    srcs = [
+        "src/lib.js",
+        ":_package_json",
+    ],
+    package = "@test-example/browser-disabled",
+    visibility = ["//visibility:public"],
+)
+
+write_file(
+    name = "_package_json",
+    out = "package.json",
+    content = ["""{"name": "@test-example/browser-disabled", "main": "./src/lib.js", "browser": {"crypto": false}}"""],
+    visibility = ["//visibility:public"],
+)
+
+js_library(
+    name = "consumer",
+    srcs = ["src/consumer.js"],
+    deps = ["//:npm-link-example/browser-disabled"],
+)
+
+# Run esbuild on code consuming that library, for the browser
+esbuild(
+    name = "bundle",
+    entry_point = "src/consumer.js",
+    output_dir = True,
+    platform = "browser",
+    deps = [":consumer"],
+)
+
+# Test that the disabled module does not break the build
+build_test(
+    name = "test",
+    targets = [":bundle"],
+)
