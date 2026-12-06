@@ -52,13 +52,18 @@ def _esbuild_repo_impl(repository_ctx):
         ),
         integrity = integrity,
     )
-    repository_ctx.symlink(
-        Label("@aspect_rules_esbuild//esbuild/private:launcher.js"),
+
+    # The generated tool repository must not link back into the source workspace:
+    # contained Darwin sandboxes cannot follow those undeclared host paths.
+    repository_ctx.file(
         "launcher.js",
+        repository_ctx.read(Label("@aspect_rules_esbuild//esbuild/private:launcher.js")),
+        executable = True,
     )
-    repository_ctx.symlink(
-        Label("@aspect_rules_esbuild//esbuild/private:plugins/bazel-sandbox.js"),
+    repository_ctx.file(
         "plugins/bazel-sandbox.js",
+        repository_ctx.read(Label("@aspect_rules_esbuild//esbuild/private:plugins/bazel-sandbox.js")),
+        executable = False,
     )
 
     # Determine structurally where the esbuild binary is located based on the platform
