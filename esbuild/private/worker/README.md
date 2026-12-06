@@ -12,16 +12,17 @@ adjacent linked `.js.map` with esbuild 0.19.9 defaults. Startup requires
 `--private-input-root=../../inputs --persistent_worker` in the private
 `execroot/_main` directory. A request names one `--entry`, one `--js`, one
 `--map` and `--mode=stock`. It rejects other stock-profile options and output
-layouts. Stock mode strips Bazel's bin-directory prefix while preserving a
-nested output suffix, so source-map paths resolve from the published JS/map
-directory. The Go API builds synchronously without starting an esbuild service
-child. Small outputs are returned inline; larger outputs require patched Bazel
-support for `clone_private_direct_file_outputs` and a confined private `out/`
-directory. It is not a general replacement for the released JS launcher:
-custom config/tsconfig, plugins (including the JS sandbox plugin), CSS, minify,
-splitting, and other options are unsupported. Warnings are reported while
-publishing successful outputs; warning text over
-64 KiB fails closed instead of sending an unbounded worker response.
+layouts. Stock mode preserves the staged entry's path layout when choosing a
+virtual output path: it strips Bazel's bin-directory prefix only when the entry
+lacks that prefix. This keeps nested source-map paths relative to the published
+JS/map directory. The Go API builds synchronously without starting an esbuild
+service child. Small outputs are returned inline; larger outputs require
+patched Bazel support for `clone_private_direct_file_outputs` and a confined
+private `out/` directory. It is not a general replacement for the released JS
+launcher: custom config/tsconfig, plugins (including the JS sandbox plugin),
+CSS, minify, splitting, and other options are unsupported. Warnings are
+reported while publishing successful outputs; warning text over 64 KiB fails
+closed instead of sending an unbounded worker response.
 Each request walks the entire private input tree to reject escaping symlinks;
 that work grows with the staged tree size. No large-input speedup is established.
 Keep this fail-closed check; benchmark and test scaling on representative large

@@ -668,8 +668,8 @@ func build(req request, privateRoot string) response {
 		resp.output = err.Error()
 		return resp
 	}
-	// The stock launcher runs from Bazel's bin directory, not the execroot.
-	// Retain its output-relative suffix so nested source-map paths still resolve.
+	// Keep the virtual outfile in the same path layout as the staged entry so
+	// esbuild's map paths resolve from the published JS/map directory.
 	virtualOutput := opts.js
 	if opts.stock && strings.HasPrefix(virtualOutput, "bazel-out/") {
 		parts := strings.SplitN(virtualOutput, "/", 4)
@@ -677,7 +677,10 @@ func build(req request, privateRoot string) response {
 			resp.output = "unsupported Bazel bin output path"
 			return resp
 		}
-		virtualOutput = parts[3]
+		binPrefix := strings.Join(parts[:3], "/") + "/"
+		if !strings.HasPrefix(opts.entry, binPrefix) {
+			virtualOutput = parts[3]
+		}
 	}
 	jsFile := filepath.Join(physicalRoot, filepath.FromSlash(virtualOutput))
 	buildOptions := api.BuildOptions{

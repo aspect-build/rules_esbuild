@@ -416,6 +416,82 @@ func TestStockModeOutputParity(t *testing.T) {
 	}
 }
 
+func TestStockModeNestedStagedOutputAndWarning(t *testing.T) {
+	for _, tc := range []struct {
+		name, source string
+		warning      bool
+	}{
+		{"clean", "console.log('nested-output');\n", false},
+		{"warning", "console.log({x: 1, x: 2});\n", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture, err := os.MkdirTemp(".", "stock-nested-")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.RemoveAll(fixture) })
+			root, err := filepath.Abs(fixture)
+			if err != nil {
+				t.Fatal(err)
+			}
+			const binDir = "bazel-out/darwin_arm64-fastbuild/bin"
+			entry := binDir + "/pkg/src/main.js"
+			js := binDir + "/pkg/nested/dist/app.js"
+			mapName := js + ".map"
+			if err := os.MkdirAll(filepath.Dir(filepath.Join(root, entry)), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(root, entry), []byte(tc.source), 0600); err != nil {
+				t.Fatal(err)
+			}
+			resp := build(request{id: 41, args: []string{
+				"--entry=" + entry, "--js=" + js, "--map=" + mapName, "--mode=stock",
+			}}, root)
+			if resp.id != 41 || resp.exit != 0 || resp.disk || resp.inline == nil ||
+				(tc.warning && (!strings.Contains(resp.output, "[WARNING]") || !strings.Contains(resp.output, "Duplicate key \"x\""))) ||
+				(!tc.warning && resp.output != "") {
+				t.Fatalf("stock build failed or misreported warnings: %+v", resp)
+			}
+			files, err := decodeInline(resp.inline)
+			if err != nil || len(files) != 2 {
+				t.Fatalf("missing nested JS/map: %v, %v", files, err)
+			}
+			want := api.Build(api.BuildOptions{
+				AbsWorkingDir: root, EntryPoints: []string{filepath.Join(root, entry)},
+				Outfile: filepath.Join(root, js), Bundle: true, Packages: api.PackagesDefault,
+				Platform: api.PlatformBrowser, Target: api.ES2015, PreserveSymlinks: false,
+				Sourcemap: api.SourceMapLinked, SourcesContent: api.SourcesContentExclude,
+				IgnoreAnnotations: true, TsconfigRaw: "{}", Write: false, LogLevel: api.LogLevelSilent,
+			})
+			if len(want.Errors) != 0 || len(want.OutputFiles) != 2 || (len(want.Warnings) != 0) != tc.warning {
+				t.Fatalf("reference build: errors=%v warnings=%v outputs=%v", want.Errors, want.Warnings, want.OutputFiles)
+			}
+			for _, file := range want.OutputFiles {
+				name := js
+				if strings.HasSuffix(file.Path, ".map") {
+					name = mapName
+				}
+				if !bytes.Equal(files[name], file.Contents) {
+					t.Fatalf("stock output %s differs from esbuild API", name)
+				}
+			}
+			var parsed struct {
+				Sources []string `json:"sources"`
+			}
+			if err := json.Unmarshal(files[mapName], &parsed); err != nil ||
+				len(parsed.Sources) != 1 || parsed.Sources[0] != "../../src/main.js" {
+				t.Fatalf("nested source map does not resolve from output: %+v, %v", parsed, err)
+			}
+			if _, err := os.Stat(filepath.Join(root, filepath.Dir(js), filepath.FromSlash(parsed.Sources[0]))); err != nil {
+				t.Fatalf("nested source map entry is missing: %v", err)
+			}
+			if _, err := os.Stat(filepath.Join(root, filepath.Dir(js))); !os.IsNotExist(err) {
+				t.Fatalf("stock mode wrote output files: %v", err)
+			}
+		})
+	}
+}
+
 func TestWarningsReportedOnSuccessfulBuild(t *testing.T) {
 	fixture, err := os.MkdirTemp(".", "warning-fixture-")
 	if err != nil {
