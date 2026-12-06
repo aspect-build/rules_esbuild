@@ -31,7 +31,8 @@ For local source checks, use Go 1.23 and run `CGO_ENABLED=0 go test ./...` from
 this directory. The [PR-only workflow](../../../.github/workflows/esbuild-worker-pr.yaml)
 also cross-builds Darwin arm64 and amd64 with CGO disabled. Its downloadable
 Actions artifacts are **untrusted test outputs**, not release assets: no native
-execution of those cross-built files,
-upstream provenance attestation, or amd64 macOS validation is supplied here.
+execution of the arm64 artifact or upstream provenance attestation is supplied
+here. The PR workflow checks the amd64 artifact on a macos-15 Intel runner,
+including its checksum, build metadata, and worker protocol output.
 Do not publish, pin as a distribution binary, or enable the worker in a
 toolchain solely because this workflow passes.

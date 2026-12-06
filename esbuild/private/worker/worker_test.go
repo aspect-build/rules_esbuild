@@ -3,13 +3,16 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/evanw/esbuild/pkg/api"
 	"golang.org/x/sys/unix"
@@ -123,6 +126,90 @@ func decodeInline(payload []byte) (map[string][]byte, error) {
 		files[name] = content
 	}
 	return files, nil
+}
+
+type boundedOutput struct {
+	bytes.Buffer
+	limit int
+}
+
+func (b *boundedOutput) Write(p []byte) (int, error) {
+	if len(p) > b.limit-b.Len() {
+		return 0, errors.New("external worker output exceeded limit")
+	}
+	return b.Buffer.Write(p)
+}
+
+func TestCrossBuiltWorkerBinary(t *testing.T) {
+	bin, set := os.LookupEnv("ESBUILD_WORKER_BIN")
+	if !set {
+		t.Skip("set ESBUILD_WORKER_BIN to smoke-test a cross-built executable")
+	}
+	if !filepath.IsAbs(bin) {
+		t.Fatalf("ESBUILD_WORKER_BIN must be an absolute path: %q", bin)
+	}
+	fixture, err := os.MkdirTemp(".", "artifact-fixture-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(fixture) })
+	if err := os.WriteFile(filepath.Join(fixture, "main.js"), []byte("console.log('artifact-smoke-42');\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	const js, sourceMap = "dist/app.js", "dist/app.js.map"
+	var input bytes.Buffer
+	for _, data := range [][]byte{
+		requestBytes(81, "--entry=main.js", "--js="+js, "--map="+sourceMap),
+		requestBytes(82, "--entry=../outside.js", "--js="+js, "--map="+sourceMap),
+	} {
+		if err := writeFrame(&input, data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin, "--private-input-root="+filepath.Base(fixture), "--persistent_worker")
+	cmd.Stdin = &input
+	cmd.WaitDelay = time.Second
+	stdout := &boundedOutput{limit: 2 << 20}
+	stderr := &boundedOutput{limit: 64 << 10}
+	cmd.Stdout, cmd.Stderr = stdout, stderr
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("cross-built worker failed: %v (stderr: %s)", err, stderr.String())
+	}
+	r := bufio.NewReader(bytes.NewReader(stdout.Bytes()))
+	frame, err := readFrame(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := decodeResponse(frame)
+	if err != nil || resp.id != 81 || resp.exit != 0 || resp.output != "" || resp.disk {
+		t.Fatalf("bad success response: %+v, %v", resp, err)
+	}
+	files, err := decodeInline(resp.inline)
+	if err != nil || len(files) != 2 || !bytes.Contains(files[js], []byte("artifact-smoke-42")) {
+		t.Fatalf("missing JS/map outputs: %v, %v", files, err)
+	}
+	var source struct {
+		Sources []string `json:"sources"`
+	}
+	if err := json.Unmarshal(files[sourceMap], &source); err != nil || len(source.Sources) != 1 || source.Sources[0] != "../main.js" {
+		t.Fatalf("invalid source map: %+v, %v", source, err)
+	}
+	frame, err = readFrame(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err = decodeResponse(frame)
+	if err != nil || resp.id != 82 || resp.exit != 1 || !strings.Contains(resp.output, "invalid relative path for --entry") || resp.inline != nil || resp.disk {
+		t.Fatalf("traversal was not rejected: %+v, %v", resp, err)
+	}
+	if _, err := r.ReadByte(); !errors.Is(err, io.EOF) {
+		t.Fatalf("unexpected trailing protocol data: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(fixture, "dist")); !os.IsNotExist(err) {
+		t.Fatalf("worker wrote output files: %v", err)
+	}
 }
 
 func TestWorkerOutputParitySameProcess(t *testing.T) {
