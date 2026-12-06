@@ -68,7 +68,13 @@ async function resolveInExecroot(build, importPath, otherOptions) {
     !result.path.startsWith('/') &&
     !result.path.startsWith('\\')
   ) {
-    // Not a relative or absolute path. Likely a module resolution that is marked "external"
+    // Not a relative or absolute path. In the "file" namespace (the default when unset) this is a
+    // module disabled by the importing package's "browser" field, e.g. `"crypto": false`. esbuild
+    // rejects such a path when a plugin returns it, so leave the import to esbuild's own resolver.
+    // A path in another namespace belongs to another plugin.
+    if (!result.namespace || result.namespace === 'file') {
+      return undefined
+    }
     return result
   }
 

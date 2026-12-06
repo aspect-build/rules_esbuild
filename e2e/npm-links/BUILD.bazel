@@ -4,6 +4,7 @@ load("@npm//:defs.bzl", "npm_link_all_packages")
 LIBRARIES = [
     "lib",
     "consumer",
+    "browser-disabled",
 ]
 
 [
