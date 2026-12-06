@@ -52,6 +52,7 @@ def _esbuild_repo_impl(repository_ctx):
         ),
         integrity = integrity,
     )
+
     # The generated tool repository must not link back into the source workspace:
     # contained Darwin sandboxes cannot follow those undeclared host paths.
     repository_ctx.file(
