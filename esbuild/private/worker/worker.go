@@ -374,8 +374,8 @@ type outputFile struct {
 }
 
 // All filesystem operations after opening the cwd are relative to directory
-// descriptors. O_NOFOLLOW prevents a replaced parent or leaf from redirecting
-// a write outside the private output tree.
+// descriptors. O_NOFOLLOW rejects symlinked parents and leaves, but a held FD
+// cannot prevent an external process from moving an already-open directory.
 func writeDiskOutputs(privateRoot string, outputs map[string][]byte, names []string) (retErr error) {
 	cwd, err := os.Getwd()
 	if err != nil {
