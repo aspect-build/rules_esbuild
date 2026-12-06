@@ -334,7 +334,8 @@ func TestStockModeOutputParity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, dir := range []string{"src", "node_modules", "store/pkg"} {
+	const binDir = "bazel-out/darwin_arm64-fastbuild/bin"
+	for _, dir := range []string{"src", "node_modules", "store/pkg", binDir} {
 		if err := os.MkdirAll(filepath.Join(root, dir), 0700); err != nil {
 			t.Fatal(err)
 		}
@@ -351,7 +352,7 @@ func TestStockModeOutputParity(t *testing.T) {
 	if err := os.Symlink("../store/pkg", filepath.Join(root, "node_modules/pkg")); err != nil {
 		t.Fatal(err)
 	}
-	entry, js := "src/main.tsx", "bazel-out/darwin_arm64-fastbuild/bin/dist/app.js"
+	entry, js := "src/main.tsx", binDir+"/dist/app.js"
 	sourceMap := js + ".map"
 	args := []string{"--entry=" + entry, "--js=" + js, "--map=" + sourceMap, "--mode=stock"}
 	resp := build(request{id: 40, args: args}, root)
@@ -363,8 +364,8 @@ func TestStockModeOutputParity(t *testing.T) {
 		t.Fatalf("invalid stock outputs: %v, %v", files, err)
 	}
 	want := api.Build(api.BuildOptions{
-		AbsWorkingDir: root, EntryPoints: []string{filepath.Join(root, entry)},
-		Outfile: filepath.Join(root, "dist/app.js"), Bundle: true, Packages: api.PackagesDefault,
+		AbsWorkingDir: filepath.Join(root, binDir), EntryPoints: []string{filepath.Join(root, entry)},
+		Outfile: filepath.Join(root, js), Bundle: true, Packages: api.PackagesDefault,
 		Platform: api.PlatformBrowser, Target: api.ES2015, PreserveSymlinks: false,
 		Sourcemap: api.SourceMapLinked, SourcesContent: api.SourcesContentExclude,
 		IgnoreAnnotations: true, TsconfigRaw: "{}", Write: false, LogLevel: api.LogLevelSilent,
@@ -374,7 +375,7 @@ func TestStockModeOutputParity(t *testing.T) {
 	}
 	for _, f := range want.OutputFiles {
 		name := js
-		wantPath := filepath.Join(root, "dist/app.js")
+		wantPath := filepath.Join(root, js)
 		if strings.HasSuffix(f.Path, ".map") {
 			name = sourceMap
 			wantPath += ".map"
@@ -402,21 +403,25 @@ func TestStockModeOutputParity(t *testing.T) {
 		t.Fatal("stock map has no sources")
 	}
 	var foundEntry bool
+	wantSource, err := filepath.Rel(filepath.Join(root, filepath.Dir(js)), filepath.Join(root, entry))
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, source := range parsed.Sources {
-		if source == "../src/main.tsx" {
+		if source == filepath.ToSlash(wantSource) {
 			foundEntry = true
 		}
 		if filepath.IsAbs(source) || strings.Contains(source, "/inputs/") {
 			t.Fatalf("stock map leaks a private staging path: %q", source)
 		}
-		if _, err := os.Stat(filepath.Join(root, "dist", filepath.FromSlash(source))); err != nil {
+		if _, err := os.Stat(filepath.Join(root, filepath.Dir(js), filepath.FromSlash(source))); err != nil {
 			t.Fatalf("stock map source %q does not resolve from output directory: %v", source, err)
 		}
 	}
 	if !foundEntry {
-		t.Fatalf("stock map does not refer to the source relative to dist/: %v", parsed.Sources)
+		t.Fatalf("stock map does not refer to the source relative to the published dist/: %v", parsed.Sources)
 	}
-	if _, err := os.Stat(filepath.Join(root, "dist")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(root, filepath.Dir(js))); !os.IsNotExist(err) {
 		t.Fatalf("stock mode wrote output files: %v", err)
 	}
 }
@@ -444,12 +449,15 @@ func TestStockModeNestedStagedOutputAndWarning(t *testing.T) {
 			entry := binDir + "/pkg/src/main.js"
 			js := binDir + "/pkg/nested/dist/app.js"
 			mapName := js + ".map"
-			virtualJS := js
-			wantSource := "../../src/main.js"
 			if tc.outsideBin {
 				entry = "src/main.js"
-				virtualJS = "pkg/nested/dist/app.js"
-				wantSource = "../../../src/main.js"
+			}
+			wantSource, err := filepath.Rel(filepath.Join(root, filepath.Dir(js)), filepath.Join(root, entry))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(filepath.Join(root, binDir), 0700); err != nil {
+				t.Fatal(err)
 			}
 			if err := os.MkdirAll(filepath.Dir(filepath.Join(root, entry)), 0700); err != nil {
 				t.Fatal(err)
@@ -470,8 +478,8 @@ func TestStockModeNestedStagedOutputAndWarning(t *testing.T) {
 				t.Fatalf("missing nested JS/map: %v, %v", files, err)
 			}
 			want := api.Build(api.BuildOptions{
-				AbsWorkingDir: root, EntryPoints: []string{filepath.Join(root, entry)},
-				Outfile: filepath.Join(root, virtualJS), Bundle: true, Packages: api.PackagesDefault,
+				AbsWorkingDir: filepath.Join(root, binDir), EntryPoints: []string{filepath.Join(root, entry)},
+				Outfile: filepath.Join(root, js), Bundle: true, Packages: api.PackagesDefault,
 				Platform: api.PlatformBrowser, Target: api.ES2015, PreserveSymlinks: false,
 				Sourcemap: api.SourceMapLinked, SourcesContent: api.SourcesContentExclude,
 				IgnoreAnnotations: true, TsconfigRaw: "{}", Write: false, LogLevel: api.LogLevelSilent,
@@ -481,7 +489,7 @@ func TestStockModeNestedStagedOutputAndWarning(t *testing.T) {
 			}
 			for _, file := range want.OutputFiles {
 				name := js
-				wantPath := filepath.Join(root, virtualJS)
+				wantPath := filepath.Join(root, js)
 				if strings.HasSuffix(file.Path, ".map") {
 					name = mapName
 					wantPath += ".map"
@@ -500,16 +508,120 @@ func TestStockModeNestedStagedOutputAndWarning(t *testing.T) {
 				len(parsed.Sources) != 1 || parsed.Sources[0] != wantSource {
 				t.Fatalf("nested source map does not resolve from output: %+v, %v", parsed, err)
 			}
-			if _, err := os.Stat(filepath.Join(root, filepath.Dir(virtualJS), filepath.FromSlash(parsed.Sources[0]))); err != nil {
+			if _, err := os.Stat(filepath.Join(root, filepath.Dir(js), filepath.FromSlash(parsed.Sources[0]))); err != nil {
 				t.Fatalf("nested source map entry is missing: %v", err)
 			}
 			if _, err := os.Stat(filepath.Join(root, filepath.Dir(js))); !os.IsNotExist(err) {
 				t.Fatalf("stock mode wrote output files: %v", err)
 			}
-			if _, err := os.Stat(filepath.Join(root, filepath.Dir(virtualJS))); !os.IsNotExist(err) {
-				t.Fatalf("stock mode wrote virtual output files: %v", err)
-			}
 		})
+	}
+
+}
+
+func TestStockMetafileJSONStringEscapes(t *testing.T) {
+	got, err := stockMetafileBytes(`{"input":"\uFEFF\u000B\u2028\uD83D\uDE00\/\u003c\u003e\u0026"}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "{\"input\":\"\ufeff\\u000b\u2028\U0001f600/<>&\"}"
+	if string(got) != want {
+		t.Fatalf("metafile differs from JSON.stringify: %q, want %q", got, want)
+	}
+	if _, err := stockMetafileBytes(`{"path":"\uD800"}`); err == nil {
+		t.Fatal("unpaired surrogate must fail closed rather than change metadata bytes")
+	}
+}
+
+func stockModeReleasedMetafileParity(t *testing.T, launcher, node, sourceName string, outsideBin bool) {
+	fixture, err := os.MkdirTemp(".", "stock-meta-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(fixture) })
+	root, err := filepath.Abs(fixture)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const binDir = "bazel-out/darwin_arm64-fastbuild/bin"
+	entry := binDir + "/pkg/src/" + sourceName
+	if outsideBin {
+		entry = "src/" + sourceName
+	}
+	js := binDir + "/pkg/nested/dist/app.js"
+	meta := binDir + "/pkg/nested/app_metadata.json"
+	if err := os.MkdirAll(filepath.Join(root, binDir), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(filepath.Join(root, entry)), 0700); err != nil {
+		t.Fatal(err)
+	}
+	sourceKey, err := filepath.Rel(filepath.Join(root, binDir), filepath.Join(root, entry))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sourceKey = filepath.ToSlash(sourceKey)
+	if err := os.WriteFile(filepath.Join(root, entry), []byte("console.log('metafile');\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	resp := build(request{id: 61, args: []string{
+		"--entry=" + entry, "--js=" + js, "--map=" + js + ".map",
+		"--metrics=" + meta, "--mode=stock",
+	}}, root)
+	if resp.id != 61 || resp.exit != 0 || resp.output != "" || resp.disk || resp.inline == nil {
+		t.Fatalf("stock metafile build failed: %+v", resp)
+	}
+	files, err := decodeInline(resp.inline)
+	if err != nil || len(files) != 3 {
+		t.Fatalf("expected JS, map, and metafile: %v, %v", files, err)
+	}
+	var parsed struct {
+		Inputs  map[string]json.RawMessage `json:"inputs"`
+		Outputs map[string]json.RawMessage `json:"outputs"`
+	}
+	if err := json.Unmarshal(files[meta], &parsed); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := parsed.Inputs[sourceKey]; !ok {
+		t.Fatalf("metafile input is not bin-relative: %s", files[meta])
+	}
+	if _, ok := parsed.Outputs["pkg/nested/dist/app.js"]; !ok {
+		t.Fatalf("metafile output is not bin-relative: %s", files[meta])
+	}
+	for _, name := range []string{js, js + ".map", meta} {
+		if _, err := os.Stat(filepath.Join(root, name)); !os.IsNotExist(err) {
+			t.Fatalf("worker wrote %s: %v", name, err)
+		}
+	}
+	const program = `const esbuild = require(process.argv[1]);
+const fs = require('fs');
+esbuild.build({entryPoints: [process.argv[2]], outfile: process.argv[3], bundle: true,
+  platform: 'browser', target: 'es2015', sourcemap: 'linked', sourcesContent: false,
+  ignoreAnnotations: true, tsconfigRaw: '{}', metafile: true,
+  preserveSymlinks: false, logLevel: 'silent', logLimit: 0})
+  .then(result => fs.writeFileSync(process.argv[4], JSON.stringify(result.metafile)))
+  .catch(err => { console.error(err); process.exit(1); });`
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, node, "-e", program,
+		filepath.Dir(filepath.Dir(launcher)), sourceKey,
+		"pkg/nested/dist/app.js", "pkg/nested/app_metadata.json")
+	cmd.Dir = filepath.Join(root, binDir)
+	cmd.Env = append(os.Environ(), "ESBUILD_BINARY_PATH=")
+	stdout := &boundedOutput{limit: 64 << 10}
+	stderr := &boundedOutput{limit: 64 << 10}
+	cmd.Stdout, cmd.Stderr = stdout, stderr
+	if err := cmd.Run(); err != nil || ctx.Err() != nil || stdout.String() != "" || stderr.String() != "" {
+		t.Fatalf("released JS API failed: %v, %v, %q, %q", err, ctx.Err(), stdout, stderr)
+	}
+	for name, relative := range map[string]string{
+		js: "pkg/nested/dist/app.js", js + ".map": "pkg/nested/dist/app.js.map",
+		meta: "pkg/nested/app_metadata.json",
+	} {
+		contents, err := os.ReadFile(filepath.Join(root, binDir, relative))
+		if err != nil || !bytes.Equal(files[name], contents) {
+			t.Fatalf("%s differs from released JS API: %v; worker=%q js=%q", name, err, files[name], contents)
+		}
 	}
 }
 
@@ -559,14 +671,14 @@ func TestStockModeReleasedJSLauncherParity(t *testing.T) {
 
 	const binDir = "bazel-out/darwin_arm64-fastbuild/bin"
 	for _, tc := range []struct {
-		name, entry, js, cliJS, source string
-		warning, failed                bool
+		name, entry, js, source string
+		warning, failed         bool
 	}{
-		{"adjacent", "src/main.tsx", binDir + "/dist/app.js", "dist/app.js", "const node = <div>hello</div>; async function read() { return 42; } console.log(node, read());\n", false, false},
-		{"nested", binDir + "/pkg/src/main.js", binDir + "/pkg/nested/dist/app.js", binDir + "/pkg/nested/dist/app.js", "console.log('nested-output');\n", false, false},
-		{"nested outside bin", "src/main.js", binDir + "/pkg/nested/dist/app.js", "pkg/nested/dist/app.js", "console.log('outside-bin');\n", false, false},
-		{"warning", binDir + "/pkg/src/main.js", binDir + "/pkg/nested/dist/app.js", binDir + "/pkg/nested/dist/app.js", "console.log({x: 1, x: 2});\n", true, false},
-		{"error", binDir + "/pkg/src/main.js", binDir + "/pkg/nested/dist/app.js", binDir + "/pkg/nested/dist/app.js", "import './missing.js';\n", false, true},
+		{"adjacent", "src/main.tsx", binDir + "/dist/app.js", "const node = <div>hello</div>; async function read() { return 42; } console.log(node, read());\n", false, false},
+		{"nested", binDir + "/pkg/src/main.js", binDir + "/pkg/nested/dist/app.js", "console.log('nested-output');\n", false, false},
+		{"nested outside bin", "src/main.js", binDir + "/pkg/nested/dist/app.js", "console.log('outside-bin');\n", false, false},
+		{"warning", binDir + "/pkg/src/main.js", binDir + "/pkg/nested/dist/app.js", "console.log({x: 1, x: 2});\n", true, false},
+		{"error", binDir + "/pkg/src/main.js", binDir + "/pkg/nested/dist/app.js", "import './missing.js';\n", false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fixture, err := os.MkdirTemp(".", "stock-npm-")
@@ -576,6 +688,15 @@ func TestStockModeReleasedJSLauncherParity(t *testing.T) {
 			t.Cleanup(func() { _ = os.RemoveAll(fixture) })
 			root, err := filepath.Abs(fixture)
 			if err != nil {
+				t.Fatal(err)
+			}
+			cliRoot := filepath.Join(root, binDir)
+			cliEntry, err := filepath.Rel(cliRoot, filepath.Join(root, tc.entry))
+			if err != nil {
+				t.Fatal(err)
+			}
+			cliJS := strings.TrimPrefix(tc.js, binDir+"/")
+			if err := os.MkdirAll(cliRoot, 0700); err != nil {
 				t.Fatal(err)
 			}
 			entryFile := filepath.Join(root, tc.entry)
@@ -604,13 +725,13 @@ func TestStockModeReleasedJSLauncherParity(t *testing.T) {
 			if _, err := r.ReadByte(); !errors.Is(err, io.EOF) {
 				t.Fatalf("unexpected worker protocol data: %v", err)
 			}
-			for _, name := range []string{tc.js, tc.js + ".map", tc.cliJS, tc.cliJS + ".map"} {
+			for _, name := range []string{tc.js, tc.js + ".map"} {
 				if _, err := os.Stat(filepath.Join(root, name)); !os.IsNotExist(err) {
 					t.Fatalf("worker wrote %s: %v", name, err)
 				}
 			}
-			stdout, stderr, cliErr := runCLI(root,
-				tc.entry, "--outfile="+tc.cliJS, "--bundle", "--platform=browser", "--target=es2015",
+			stdout, stderr, cliErr := runCLI(cliRoot,
+				cliEntry, "--outfile="+cliJS, "--bundle", "--platform=browser", "--target=es2015",
 				"--sourcemap=linked", "--sources-content=false", "--ignore-annotations", "--tsconfig-raw={}",
 				"--log-level=warning", "--log-limit=0", "--color=false",
 			)
@@ -624,8 +745,8 @@ func TestStockModeReleasedJSLauncherParity(t *testing.T) {
 					!strings.Contains(resp.output, "Could not resolve") || !strings.Contains(stderr, "Could not resolve") {
 					t.Fatalf("error parity: worker=%+v, launcher=%q, %v", resp, stderr, cliErr)
 				}
-				for _, name := range []string{tc.cliJS, tc.cliJS + ".map"} {
-					if _, err := os.Stat(filepath.Join(root, name)); !os.IsNotExist(err) {
+				for _, name := range []string{cliJS, cliJS + ".map"} {
+					if _, err := os.Stat(filepath.Join(cliRoot, name)); !os.IsNotExist(err) {
 						t.Fatalf("failed launcher wrote %s: %v", name, err)
 					}
 				}
@@ -649,14 +770,26 @@ func TestStockModeReleasedJSLauncherParity(t *testing.T) {
 			}
 			for _, suffix := range []string{"", ".map"} {
 				published := tc.js + suffix
-				cliFile := tc.cliJS + suffix
-				contents, err := os.ReadFile(filepath.Join(root, cliFile))
+				cliFile := cliJS + suffix
+				contents, err := os.ReadFile(filepath.Join(cliRoot, cliFile))
 				if err != nil || !bytes.Equal(files[published], contents) {
 					t.Fatalf("%s differs from released JS launcher output %s: %v", published, cliFile, err)
 				}
 			}
 		})
 	}
+	t.Run("stock metafile", func(t *testing.T) {
+		stockModeReleasedMetafileParity(t, launcher, node, "main.js", false)
+	})
+	t.Run("stock metafile Unicode", func(t *testing.T) {
+		stockModeReleasedMetafileParity(t, launcher, node, "\ufeffmain.js", false)
+	})
+	t.Run("stock metafile control", func(t *testing.T) {
+		stockModeReleasedMetafileParity(t, launcher, node, "control\vmain.js", false)
+	})
+	t.Run("stock metafile outside bin", func(t *testing.T) {
+		stockModeReleasedMetafileParity(t, launcher, node, "main.js", true)
+	})
 }
 
 func TestWarningsReportedOnSuccessfulBuild(t *testing.T) {
@@ -747,7 +880,6 @@ func TestInvalidRequestsAndResponses(t *testing.T) {
 		{"duplicate mode", requestBytes(7, append(base, "--mode=stock", "--mode=stock")...)},
 		{"unsupported stock flag", requestBytes(7, append(base, "--mode=stock", "--platform=browser")...)},
 		{"misnamed linked map", requestBytes(7, base[0], base[1], "--map=out/other.js.map", "--mode=stock")},
-		{"stock metrics", requestBytes(7, append(base, "--metrics=out/metrics.json", "--mode=stock")...)},
 		{"stock tree", requestBytes(7, append(base, "--tree=out", "--mode=stock")...)},
 		{"malformed protobuf", append(requestBytes(7, base...), 10, 9)},
 		{"unknown field", append(requestBytes(7, base...), 64, 0)},

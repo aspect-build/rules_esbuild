@@ -2,6 +2,8 @@ package main
 
 import (
 	"bufio"
+	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -9,6 +11,7 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/evanw/esbuild/pkg/api"
 	"golang.org/x/sys/unix"
@@ -490,6 +493,75 @@ func normalizedRelative(value string) bool {
 		!path.IsAbs(value) && !filepath.IsAbs(value) && path.Clean(value) == value
 }
 
+func stockMetafileBytes(raw string) ([]byte, error) {
+	var compact bytes.Buffer
+	if err := json.Compact(&compact, []byte(raw)); err != nil {
+		return nil, err
+	}
+	// esbuild's Go API indents and escapes Unicode; the stock JS launcher
+	// writes JSON.stringify(result.metafile). Re-encode strings while retaining
+	// esbuild's field order and numeric values.
+	src := compact.Bytes()
+	out := make([]byte, 0, len(src))
+	const hex = "0123456789abcdef"
+	for i := 0; i < len(src); i++ {
+		if src[i] != '"' {
+			out = append(out, src[i])
+			continue
+		}
+		start := i
+		for i++; i < len(src); i++ {
+			if src[i] == '\\' {
+				i++
+			} else if src[i] == '"' {
+				break
+			}
+		}
+		if i >= len(src) {
+			return nil, errors.New("unterminated esbuild metafile string")
+		}
+		if bytes.IndexByte(src[start:i+1], '\\') < 0 {
+			out = append(out, src[start:i+1]...)
+			continue
+		}
+		var text string
+		if err := json.Unmarshal(src[start:i+1], &text); err != nil {
+			return nil, err
+		}
+		if strings.ContainsRune(text, utf8.RuneError) &&
+			bytes.Contains(bytes.ToLower(src[start:i+1]), []byte(`\ud`)) {
+			return nil, errors.New("unsupported unpaired surrogate in esbuild metafile")
+		}
+		out = append(out, '"')
+		for _, r := range text {
+			switch r {
+			case '"', '\\':
+				out = append(out, '\\', byte(r))
+			case '\b':
+				out = append(out, '\\', 'b')
+			case '\t':
+				out = append(out, '\\', 't')
+			case '\n':
+				out = append(out, '\\', 'n')
+			case '\f':
+				out = append(out, '\\', 'f')
+			case '\r':
+				out = append(out, '\\', 'r')
+			default:
+				if r < 0x20 {
+					out = append(out, '\\', 'u', '0', '0', hex[r>>4], hex[r&15])
+				} else {
+					var buf [utf8.UTFMax]byte
+					n := utf8.EncodeRune(buf[:], r)
+					out = append(out, buf[:n]...)
+				}
+			}
+		}
+		out = append(out, '"')
+	}
+	return out, nil
+}
+
 func parseOptions(args []string) (options, error) {
 	var opts options
 	seen := make(map[string]bool)
@@ -531,8 +603,8 @@ func parseOptions(args []string) (options, error) {
 	if opts.stock && opts.sourceMap != opts.js+".map" {
 		return opts, errors.New("stock mode requires --map to be --js plus .map")
 	}
-	if opts.stock && (opts.metrics != "" || opts.tree != "") {
-		return opts, errors.New("stock mode supports only a direct JS and map pair")
+	if opts.stock && opts.tree != "" {
+		return opts, errors.New("stock mode does not support output trees")
 	}
 	if opts.js == opts.sourceMap || (opts.metrics != "" && (opts.metrics == opts.js || opts.metrics == opts.sourceMap)) {
 		return opts, errors.New("duplicate direct output path")
@@ -668,9 +740,10 @@ func build(req request, privateRoot string) response {
 		resp.output = err.Error()
 		return resp
 	}
-	// Keep the virtual outfile in the same path layout as the staged entry so
-	// esbuild's map paths resolve from the published JS/map directory.
+	// Match the stock launcher's bin-relative coordinates for metafile keys and
+	// source maps; other profiles keep their private-root working directory.
 	virtualOutput := opts.js
+	workingDir := physicalRoot
 	if opts.stock && strings.HasPrefix(virtualOutput, "bazel-out/") {
 		parts := strings.SplitN(virtualOutput, "/", 4)
 		if len(parts) != 4 || parts[1] == "" || parts[2] != "bin" {
@@ -678,13 +751,14 @@ func build(req request, privateRoot string) response {
 			return resp
 		}
 		binPrefix := strings.Join(parts[:3], "/") + "/"
-		if !strings.HasPrefix(opts.entry, binPrefix) {
-			virtualOutput = parts[3]
-		}
+		// The stock launcher runs from Bazel's bin directory. Keep that
+		// coordinate system even if an entry lies outside the bin tree.
+		workingDir = filepath.Join(physicalRoot, filepath.FromSlash(binPrefix))
+		virtualOutput = parts[3]
 	}
-	jsFile := filepath.Join(physicalRoot, filepath.FromSlash(virtualOutput))
+	jsFile := filepath.Join(workingDir, filepath.FromSlash(virtualOutput))
 	buildOptions := api.BuildOptions{
-		AbsWorkingDir:    physicalRoot,
+		AbsWorkingDir:    workingDir,
 		EntryPoints:      []string{filepath.Join(physicalRoot, filepath.FromSlash(opts.entry))},
 		Outfile:          jsFile,
 		Bundle:           true,
@@ -739,7 +813,16 @@ func build(req request, privateRoot string) response {
 		return resp
 	}
 	if opts.metrics != "" {
-		outputs[opts.metrics] = []byte(result.Metafile)
+		if opts.stock {
+			contents, err := stockMetafileBytes(result.Metafile)
+			if err != nil {
+				resp.output = "invalid esbuild metafile: " + err.Error()
+				return resp
+			}
+			outputs[opts.metrics] = contents
+		} else {
+			outputs[opts.metrics] = []byte(result.Metafile)
+		}
 	}
 	names := []string{opts.js, opts.sourceMap}
 	if opts.metrics != "" {

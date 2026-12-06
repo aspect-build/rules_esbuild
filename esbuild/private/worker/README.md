@@ -8,15 +8,17 @@ to the root `MODULE.bazel` and changes no default actions.
 
 The worker accepts Bazel's length-delimited protobuf worker protocol. Its
 `--mode=stock` profile covers a single bundled browser/ES2015 JS entry and an
-adjacent linked `.js.map` with esbuild 0.27.2 defaults. Startup requires
+adjacent linked `.js.map` with esbuild 0.27.2 defaults. An optional `--metrics`
+publishes the stock launcher's compact, bin-relative JSON metafile as a third
+output. Startup requires
 `--private-input-root=../../inputs --persistent_worker` in the private
 `execroot/_main` directory. A request names one `--entry`, one `--js`, one
 `--map` and `--mode=stock`. It rejects other stock-profile options and output
-layouts. Stock mode preserves the staged entry's path layout when choosing a
-virtual output path: it strips Bazel's bin-directory prefix only when the entry
-lacks that prefix. This keeps nested source-map paths relative to the published
-JS/map directory. The Go API builds synchronously without starting an esbuild
-service child. Small outputs are returned inline; larger outputs require
+layouts. When `--js` lies under Bazel's bin directory, stock mode builds from
+that directory even if the staged entry lies outside it. This keeps metafile
+keys and nested source-map paths relative to the published JS/map directory.
+The Go API builds synchronously without starting an esbuild service child.
+Small outputs are returned inline; larger outputs require
 patched Bazel support for `clone_private_direct_file_outputs` and a confined
 private `out/` directory. It is not a general replacement for the released JS
 launcher: custom config/tsconfig, plugins (including the JS sandbox plugin),
