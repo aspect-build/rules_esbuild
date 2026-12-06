@@ -263,7 +263,8 @@ func TestStockModeOutputParity(t *testing.T) {
 	if err := os.Symlink("../store/pkg", filepath.Join(root, "node_modules/pkg")); err != nil {
 		t.Fatal(err)
 	}
-	entry, js, sourceMap := "src/main.tsx", "dist/app.js", "dist/app.js.map"
+	entry, js := "src/main.tsx", "bazel-out/darwin_arm64-fastbuild/bin/dist/app.js"
+	sourceMap := js + ".map"
 	args := []string{"--entry=" + entry, "--js=" + js, "--map=" + sourceMap, "--mode=stock"}
 	resp := build(request{id: 40, args: args}, root)
 	if resp.id != 40 || resp.exit != 0 || resp.output != "" || resp.disk || resp.inline == nil {
@@ -275,7 +276,7 @@ func TestStockModeOutputParity(t *testing.T) {
 	}
 	want := api.Build(api.BuildOptions{
 		AbsWorkingDir: root, EntryPoints: []string{filepath.Join(root, entry)},
-		Outfile: filepath.Join(root, filepath.Base(js)), Bundle: true, Packages: api.PackagesDefault,
+		Outfile: filepath.Join(root, "dist/app.js"), Bundle: true, Packages: api.PackagesDefault,
 		Platform: api.PlatformBrowser, Target: api.ES2015, PreserveSymlinks: false,
 		Sourcemap: api.SourceMapLinked, SourcesContent: api.SourcesContentExclude,
 		IgnoreAnnotations: true, TsconfigRaw: "{}", Write: false, LogLevel: api.LogLevelSilent,
@@ -307,10 +308,20 @@ func TestStockModeOutputParity(t *testing.T) {
 	if len(parsed.Sources) == 0 {
 		t.Fatal("stock map has no sources")
 	}
+	var foundEntry bool
 	for _, source := range parsed.Sources {
-		if strings.HasPrefix(source, "../") || strings.Contains(source, "/inputs/") {
+		if source == "../src/main.tsx" {
+			foundEntry = true
+		}
+		if filepath.IsAbs(source) || strings.Contains(source, "/inputs/") {
 			t.Fatalf("stock map leaks a private staging path: %q", source)
 		}
+		if _, err := os.Stat(filepath.Join(root, "dist", filepath.FromSlash(source))); err != nil {
+			t.Fatalf("stock map source %q does not resolve from output directory: %v", source, err)
+		}
+	}
+	if !foundEntry {
+		t.Fatalf("stock map does not refer to the source relative to dist/: %v", parsed.Sources)
 	}
 	if _, err := os.Stat(filepath.Join(root, "dist")); !os.IsNotExist(err) {
 		t.Fatalf("stock mode wrote output files: %v", err)

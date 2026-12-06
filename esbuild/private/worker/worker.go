@@ -635,13 +635,18 @@ func build(req request, privateRoot string) response {
 		resp.output = err.Error()
 		return resp
 	}
-	// Write=false keeps this path virtual. Giving esbuild the same output-relative
-	// layout as the host execroot prevents private staging paths in source maps.
-	jsFile := filepath.Join(physicalRoot, filepath.FromSlash(opts.js))
-	if opts.stock {
-		// The released rule runs the CLI in the execroot, then Bazel publishes its outputs.
-		jsFile = filepath.Join(physicalRoot, filepath.Base(opts.js))
+	// The stock launcher runs from Bazel's bin directory, not the execroot.
+	// Retain its output-relative suffix so nested source-map paths still resolve.
+	virtualOutput := opts.js
+	if opts.stock && strings.HasPrefix(virtualOutput, "bazel-out/") {
+		parts := strings.SplitN(virtualOutput, "/", 4)
+		if len(parts) != 4 || parts[1] == "" || parts[2] != "bin" {
+			resp.output = "unsupported Bazel bin output path"
+			return resp
+		}
+		virtualOutput = parts[3]
 	}
+	jsFile := filepath.Join(physicalRoot, filepath.FromSlash(virtualOutput))
 	buildOptions := api.BuildOptions{
 		AbsWorkingDir:    physicalRoot,
 		EntryPoints:      []string{filepath.Join(physicalRoot, filepath.FromSlash(opts.entry))},
