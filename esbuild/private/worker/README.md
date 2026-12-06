@@ -19,7 +19,9 @@ child. Small outputs are returned inline; larger outputs require patched Bazel
 support for `clone_private_direct_file_outputs` and a confined private `out/`
 directory. It is not a general replacement for the released JS launcher:
 custom config/tsconfig, plugins (including the JS sandbox plugin), CSS, minify,
-splitting, and other options are unsupported. Warnings fail the worker request.
+splitting, and other options are unsupported. Warnings are reported while
+publishing successful outputs; warning text over
+64 KiB fails closed instead of sending an unbounded worker response.
 Each request walks the entire private input tree to reject escaping symlinks;
 that work grows with the staged tree size. No large-input speedup is established.
 Keep this fail-closed check; benchmark and test scaling on representative large

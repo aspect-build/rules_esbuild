@@ -328,7 +328,7 @@ func TestStockModeOutputParity(t *testing.T) {
 	}
 }
 
-func TestWarningsFailClosedAndWorkerRecovers(t *testing.T) {
+func TestWarningsReportedOnSuccessfulBuild(t *testing.T) {
 	fixture, err := os.MkdirTemp(".", "warning-fixture-")
 	if err != nil {
 		t.Fatal(err)
@@ -370,10 +370,13 @@ func TestWarningsFailClosedAndWorkerRecovers(t *testing.T) {
 				t.Fatal(err)
 			}
 			resp, err := decodeResponse(frame)
-			if err != nil || resp.id != 50 || resp.exit != 1 || resp.inline != nil || resp.disk ||
+			if err != nil || resp.id != 50 || resp.exit != 0 || resp.inline == nil || resp.disk ||
 				!strings.Contains(resp.output, "[WARNING]") || !strings.Contains(resp.output, "Duplicate key \"x\"") ||
 				!strings.Contains(resp.output, "warning.js") {
-				t.Fatalf("warning was not reported as failure: %+v, %v", resp, err)
+				t.Fatalf("warning did not accompany successful output: %+v, %v", resp, err)
+			}
+			if files, err := decodeInline(resp.inline); err != nil || len(files) != 2 {
+				t.Fatalf("warning build did not publish JS and map: %v, %v", files, err)
 			}
 			frame, err = readFrame(r)
 			if err != nil {
@@ -381,7 +384,7 @@ func TestWarningsFailClosedAndWorkerRecovers(t *testing.T) {
 			}
 			resp, err = decodeResponse(frame)
 			if err != nil || resp.id != 51 || resp.exit != 0 || resp.output != "" || resp.inline == nil || resp.disk {
-				t.Fatalf("worker did not recover after warning: %+v, %v", resp, err)
+				t.Fatalf("worker did not serve request after warning: %+v, %v", resp, err)
 			}
 			if _, err := decodeInline(resp.inline); err != nil {
 				t.Fatal(err)
@@ -549,6 +552,26 @@ func TestOversizeDiskOutputsAndRecovery(t *testing.T) {
 	}
 	if _, err := r.ReadByte(); !errors.Is(err, io.EOF) {
 		t.Fatalf("extra response: %v", err)
+	}
+}
+
+func TestWarningsWithDiskOutputs(t *testing.T) {
+	root, input := diskFixture(t)
+	source := "console.log({x: 1, x: 2}); console.log('" + strings.Repeat("x", maxInlineBytes) + "');\n"
+	if err := os.WriteFile(filepath.Join(input, "main.js"), []byte(source), 0600); err != nil {
+		t.Fatal(err)
+	}
+	resp := build(request{id: 25, args: []string{
+		"--entry=main.js", "--js=dist/main.js", "--map=dist/main.js.map", "--mode=stock",
+	}}, input)
+	if resp.id != 25 || resp.exit != 0 || !resp.disk || resp.inline != nil ||
+		!strings.Contains(resp.output, "Duplicate key \"x\"") {
+		t.Fatalf("warning did not accompany disk output: %+v", resp)
+	}
+	for _, name := range []string{"main.js", "main.js.map"} {
+		if info, err := os.Lstat(filepath.Join(root, "out", "dist", name)); err != nil || !info.Mode().IsRegular() {
+			t.Fatalf("missing regular disk output %s: %v", name, err)
+		}
 	}
 }
 

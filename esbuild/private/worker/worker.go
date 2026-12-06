@@ -18,6 +18,7 @@ const (
 	maxInlineBytes  = 1 << 20
 	maxRequestBytes = 64 << 20
 	maxDiskBytes    = 512 << 20
+	maxWarningBytes = 64 << 10
 )
 
 type request struct {
@@ -677,7 +678,10 @@ func build(req request, privateRoot string) response {
 	}
 	if len(result.Warnings) != 0 {
 		resp.output = strings.Join(api.FormatMessages(result.Warnings, api.FormatMessagesOptions{Kind: api.WarningMessage, Color: false}), "")
-		return resp
+		if len(resp.output) > maxWarningBytes {
+			resp.output = "esbuild warnings exceed 64 KiB"
+			return resp
+		}
 	}
 	if len(result.OutputFiles) != 2 {
 		resp.output = fmt.Sprintf("expected js and map from esbuild, got %d files", len(result.OutputFiles))
