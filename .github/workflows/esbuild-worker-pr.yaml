@@ -82,7 +82,6 @@ jobs:
       CGO_ENABLED: '0'
       GOTOOLCHAIN: local
       GOFLAGS: -mod=readonly
-      ESBUILD_WORKER_BIN: ${{ runner.temp }}/esbuild-worker/esbuild_worker_bin
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -96,6 +95,8 @@ jobs:
           name: untrusted-esbuild-worker-darwin-amd64
           path: ${{ runner.temp }}/esbuild-worker/
       - name: Verify and execute the cross-built Intel worker
+        env:
+          ESBUILD_WORKER_BIN: ${{ runner.temp }}/esbuild-worker/esbuild_worker_bin
         run: |
           test "$(uname -m)" = x86_64
           cd "$RUNNER_TEMP/esbuild-worker"
