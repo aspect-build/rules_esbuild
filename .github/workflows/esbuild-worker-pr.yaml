@@ -28,6 +28,11 @@ jobs:
           go-version: '1.23.12'
           cache: false
       - run: go test -count=1 ./...
+      - name: Compare with released esbuild JS launcher
+        run: |
+          npm --prefix "$RUNNER_TEMP/esbuild-stock" install --no-audit --no-fund --ignore-scripts esbuild@0.27.2
+          ESBUILD_STOCK_JS_CLI="$RUNNER_TEMP/esbuild-stock/node_modules/esbuild/bin/esbuild" \
+            go test -count=1 -run '^TestStockModeReleasedJSLauncherParity$' .
 
   cross-build:
     needs: test

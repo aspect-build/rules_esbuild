@@ -1,4 +1,4 @@
-# Experimental esbuild 0.19.9 clone-private worker
+# Experimental esbuild 0.27.2 clone-private worker
 
 This is experimental source for a standalone Go prototype, not a registered
 Bazel toolchain or an opt-in rule implementation. The implementation and its
@@ -8,7 +8,7 @@ to the root `MODULE.bazel` and changes no default actions.
 
 The worker accepts Bazel's length-delimited protobuf worker protocol. Its
 `--mode=stock` profile covers a single bundled browser/ES2015 JS entry and an
-adjacent linked `.js.map` with esbuild 0.19.9 defaults. Startup requires
+adjacent linked `.js.map` with esbuild 0.27.2 defaults. Startup requires
 `--private-input-root=../../inputs --persistent_worker` in the private
 `execroot/_main` directory. A request names one `--entry`, one `--js`, one
 `--map` and `--mode=stock`. It rejects other stock-profile options and output
@@ -29,8 +29,12 @@ Keep this fail-closed check; benchmark and test scaling on representative large
 JS trees before making performance claims.
 
 For local source checks, use Go 1.23 and run `CGO_ENABLED=0 go test ./...` from
-this directory. The [PR-only workflow](../../../.github/workflows/esbuild-worker-pr.yaml)
-also cross-builds Darwin arm64 and amd64 with CGO disabled. Its downloadable
+this directory. To also compare stock outputs and diagnostics with the released
+0.27.2 npm JS launcher, set `ESBUILD_STOCK_JS_CLI` to the absolute path of its
+`bin/esbuild` and ensure Node is available; the test skips when unset. The
+[PR-only workflow](../../../.github/workflows/esbuild-worker-pr.yaml)
+installs the pinned npm launcher for this parity check and cross-builds Darwin
+arm64 and amd64 with CGO disabled. Its downloadable
 Actions artifacts are **untrusted test outputs**, not release assets: no native
 execution of the arm64 artifact or upstream provenance attestation is supplied
 here. The PR workflow checks the amd64 artifact on a macos-15 Intel runner,
