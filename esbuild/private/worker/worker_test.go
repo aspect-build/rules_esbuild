@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -871,6 +872,115 @@ func TestUnusedSymlinkRetargetedBetweenRequestsIsRejected(t *testing.T) {
 	if second.exit != 1 || second.inline != nil || second.disk || !strings.Contains(second.output, "symlink") {
 		t.Fatalf("unused retargeted symlink escaped: %+v", second)
 	}
+}
+
+func TestLargeFlatInputScanRejectsRetargetedLink(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "main.js"), []byte("console.log(1);\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 600; i++ {
+		if err := os.WriteFile(filepath.Join(root, fmt.Sprintf("file-%04d.js", i)), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	link := filepath.Join(root, "unused.js")
+	if err := os.Symlink("main.js", link); err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"--entry=main.js", "--js=out/main.js", "--map=out/main.js.map"}
+	if first := build(request{args: args}, root); first.exit != 0 {
+		t.Fatalf("contained link in large directory rejected: %s", first.output)
+	}
+	if err := os.Remove(link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/etc/passwd", link); err != nil {
+		t.Fatal(err)
+	}
+	second := build(request{args: args}, root)
+	if second.exit != 1 || second.inline != nil || second.disk || !strings.Contains(second.output, "symlink escapes private input root") {
+		t.Fatalf("unused retargeted link in large directory was not rejected: %+v", second)
+	}
+}
+
+func TestNestedEscapingLinkRejected(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "main.js"), []byte("console.log(1);\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, "nested", "pkg"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(root, "nested", "safe"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("safe", filepath.Join(root, "nested", "alias")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("../safe/../../..", filepath.Join(root, "nested", "pkg", "unused")); err != nil {
+		t.Fatal(err)
+	}
+	resp := build(request{args: []string{"--entry=main.js", "--js=out/main.js", "--map=out/main.js.map"}}, root)
+	if resp.exit != 1 || resp.inline != nil || resp.disk || !strings.Contains(resp.output, "symlink escapes private input root") {
+		t.Fatalf("nested link escaping through parent components was not rejected: %+v", resp)
+	}
+}
+
+func BenchmarkStagedLinkScanLargeTree(b *testing.B) {
+	root := b.TempDir()
+	for i := 0; i < 16384; i++ {
+		if err := os.WriteFile(filepath.Join(root, fmt.Sprintf("file-%05d.js", i)), nil, 0600); err != nil {
+			b.Fatal(err)
+		}
+	}
+	for i := 0; i < 32; i++ {
+		dir := filepath.Join(root, fmt.Sprintf("dir-%02d", i))
+		if err := os.Mkdir(dir, 0700); err != nil {
+			b.Fatal(err)
+		}
+		for j := 0; j < 32; j++ {
+			if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("file-%02d.js", j)), nil, 0600); err != nil {
+				b.Fatal(err)
+			}
+		}
+		if err := os.Symlink("../file-00000.js", filepath.Join(dir, "link.js")); err != nil {
+			b.Fatal(err)
+		}
+	}
+	walkDirScan := func() error {
+		return filepath.WalkDir(root, func(name string, entry os.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if entry.Type()&os.ModeSymlink != 0 {
+				return resolveStagedLink(root, name)
+			}
+			return nil
+		})
+	}
+	if err := walkDirScan(); err != nil {
+		b.Fatal(err)
+	}
+	if err := scanStagedLinks(root); err != nil {
+		b.Fatal(err)
+	}
+	b.Run("WalkDir", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			if err := walkDirScan(); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("ReadDir256", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			if err := scanStagedLinks(root); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
 }
 
 func TestPrivateRootRelativeToWorkerDirectory(t *testing.T) {

@@ -610,6 +610,47 @@ func resolveStagedLink(root, name string) error {
 	return nil
 }
 
+func scanStagedDirectory(root, dir string, pending *[]string) (retErr error) {
+	fd, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return err
+	}
+	f := os.NewFile(uintptr(fd), dir)
+	defer func() { retErr = errors.Join(retErr, f.Close()) }()
+	for {
+		entries, readErr := f.ReadDir(256)
+		for _, entry := range entries {
+			name := filepath.Join(dir, entry.Name())
+			if entry.Type()&os.ModeSymlink != 0 {
+				if err := resolveStagedLink(root, name); err != nil {
+					return err
+				}
+			} else if entry.IsDir() {
+				*pending = append(*pending, name)
+			}
+		}
+		if errors.Is(readErr, io.EOF) {
+			return nil
+		}
+		if readErr != nil {
+			return readErr
+		}
+	}
+}
+
+func scanStagedLinks(root string) error {
+	pending := []string{root}
+	for len(pending) != 0 {
+		last := len(pending) - 1
+		dir := pending[last]
+		pending = pending[:last]
+		if err := scanStagedDirectory(root, dir, &pending); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func build(req request, privateRoot string) response {
 	resp := response{id: req.id, exit: 1}
 	opts, err := parseOptions(req.args)
@@ -622,17 +663,8 @@ func build(req request, privateRoot string) response {
 		resp.output = err.Error()
 		return resp
 	}
-	// WalkDir does not descend through directory symlinks; their actual target
-	// directories are inspected when walking their physical in-tree location.
-	if err := filepath.WalkDir(physicalRoot, func(name string, entry os.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if entry.Type()&os.ModeSymlink != 0 {
-			return resolveStagedLink(physicalRoot, name)
-		}
-		return nil
-	}); err != nil {
+	// Scan all inputs on each request, without following directory symlinks.
+	if err := scanStagedLinks(physicalRoot); err != nil {
 		resp.output = err.Error()
 		return resp
 	}
