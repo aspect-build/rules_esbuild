@@ -1,0 +1,787 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/json"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/evanw/esbuild/pkg/api"
+	"golang.org/x/sys/unix"
+)
+
+func requestBytes(id uint64, args ...string) []byte {
+	var data []byte
+	for _, arg := range args {
+		data = appendBytes(data, 1, []byte(arg))
+	}
+	return appendInt(data, 3, id)
+}
+
+func frameBytes(data []byte) []byte {
+	var b bytes.Buffer
+	_ = writeFrame(&b, data)
+	return b.Bytes()
+}
+
+func decodeResponse(data []byte) (response, error) {
+	var resp response
+	var seenExit, seenID, seenInline, seenDisk bool
+	for pos := 0; pos < len(data); {
+		tag, err := readVarint(data, &pos)
+		if err != nil {
+			return resp, err
+		}
+		switch tag {
+		case 8, 24:
+			n, err := readVarint(data, &pos)
+			if err != nil || n > 0x7fffffff {
+				return resp, errors.New("invalid response integer")
+			}
+			if tag == 8 {
+				if seenExit {
+					return resp, errors.New("duplicate exit_code")
+				}
+				seenExit, resp.exit = true, int32(n)
+			} else {
+				if seenID {
+					return resp, errors.New("duplicate request_id")
+				}
+				seenID, resp.id = true, int32(n)
+			}
+		case 18, 42:
+			value, err := readBytes(data, &pos)
+			if err != nil {
+				return resp, err
+			}
+			if tag == 18 {
+				resp.output = string(value)
+			} else {
+				if seenInline {
+					return resp, errors.New("duplicate inline_output")
+				}
+				seenInline, resp.inline = true, value
+			}
+		case 80:
+			value, err := readVarint(data, &pos)
+			if err != nil || value != 1 || seenDisk {
+				return resp, errors.New("invalid clone_private_direct_file_outputs")
+			}
+			seenDisk, resp.disk = true, true
+		default:
+			return resp, errors.New("unknown response field")
+		}
+	}
+	if !seenExit || !seenID {
+		return resp, errors.New("missing required response fields")
+	}
+	if seenDisk && (seenInline || resp.exit != 0) {
+		return resp, errors.New("disk response cannot include inline output or an error")
+	}
+	return resp, nil
+}
+
+func decodeInline(payload []byte) (map[string][]byte, error) {
+	files := make(map[string][]byte)
+	for pos := 0; pos < len(payload); {
+		tag, err := readVarint(payload, &pos)
+		if err != nil || tag != 10 {
+			return nil, errors.New("invalid inline entry tag")
+		}
+		entry, err := readBytes(payload, &pos)
+		if err != nil {
+			return nil, err
+		}
+		var name string
+		var content []byte
+		for at := 0; at < len(entry); {
+			field, err := readVarint(entry, &at)
+			if err != nil {
+				return nil, err
+			}
+			value, err := readBytes(entry, &at)
+			if err != nil {
+				return nil, err
+			}
+			switch field {
+			case 10:
+				name = string(value)
+			case 18:
+				content = value
+			default:
+				return nil, errors.New("invalid inline field")
+			}
+		}
+		if name == "" || content == nil || files[name] != nil {
+			return nil, errors.New("missing or duplicate output")
+		}
+		files[name] = content
+	}
+	return files, nil
+}
+
+func TestWorkerOutputParitySameProcess(t *testing.T) {
+	// Make fixtures only inside the prototype directory, not a global temp root.
+	fixture, err := os.MkdirTemp(".", "fixture-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(fixture) })
+	dir := filepath.Base(fixture)
+	if err := os.WriteFile(filepath.Join(fixture, "dep.js"), []byte("export const x = 42;\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(fixture, "main.js"), []byte("import {x} from './dep.js'; import fs from 'fs'; console.log(x, fs);\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	entry, js, sourceMap := "main.js", dir+"/dist/app.js", dir+"/dist/app.js.map"
+	baseArgs := []string{"--entry=" + entry, "--js=" + js, "--map=" + sourceMap}
+	metrics := dir + "/dist/meta.json"
+	var input bytes.Buffer
+	namespace := appendBytes(nil, 1, []byte("main.js"))
+	namespace = appendBytes(namespace, 1, []byte("dep.js"))
+	first := appendBytes(requestBytes(12, append(baseArgs, "--metrics="+metrics)...), 7, namespace)
+	if err := writeFrame(&input, first); err != nil {
+		t.Fatal(err)
+	}
+	second := appendBytes(requestBytes(13, baseArgs...), 7, namespace)
+	if err := writeFrame(&input, second); err != nil {
+		t.Fatal(err)
+	}
+	var output bytes.Buffer
+	privateRoot, err := parseStartup([]string{"--private-input-root=" + dir, "--persistent_worker"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := serve(&input, &output, privateRoot); err != nil {
+		t.Fatal(err)
+	}
+	r := bufio.NewReader(&output)
+	for _, tc := range []struct {
+		id      int32
+		metrics bool
+	}{{12, true}, {13, false}} {
+		frame, err := readFrame(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := decodeResponse(frame)
+		if err != nil || resp.id != tc.id || resp.exit != 0 || resp.output != "" || resp.disk {
+			t.Fatalf("bad response: %+v, %v", resp, err)
+		}
+		files, err := decodeInline(resp.inline)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := api.Build(api.BuildOptions{
+			AbsWorkingDir: privateRoot, EntryPoints: []string{filepath.Join(privateRoot, entry)},
+			Outfile: filepath.Join(privateRoot, js), Bundle: true, Packages: api.PackagesExternal,
+			Platform: api.PlatformNode, PreserveSymlinks: true, Sourcemap: api.SourceMapExternal,
+			Metafile: tc.metrics, Write: false, LogLevel: api.LogLevelSilent,
+		})
+		if len(want.Errors) != 0 || len(want.Warnings) != 0 || len(want.OutputFiles) != 2 {
+			t.Fatalf("reference build had errors or warnings: errors=%+v warnings=%+v", want.Errors, want.Warnings)
+		}
+		count := 2
+		if tc.metrics {
+			count++
+			if !bytes.Equal(files[metrics], []byte(want.Metafile)) {
+				t.Fatal("metafile differs from direct esbuild build")
+			}
+		}
+		if len(files) != count {
+			t.Fatalf("expected %d inline files, got %v", count, files)
+		}
+		for _, f := range want.OutputFiles {
+			name := js
+			if strings.HasSuffix(f.Path, ".map") {
+				name = sourceMap
+			}
+			if !bytes.Equal(files[name], f.Contents) {
+				t.Fatalf("%s differs from direct esbuild build", name)
+			}
+		}
+		var parsed struct {
+			Sources []string `json:"sources"`
+		}
+		if err := json.Unmarshal(files[sourceMap], &parsed); err != nil {
+			t.Fatalf("invalid source map: %v", err)
+		}
+		if len(parsed.Sources) == 0 {
+			t.Fatal("source map has no sources")
+		}
+		for _, source := range parsed.Sources {
+			if filepath.IsAbs(source) || strings.Contains(source, "/inputs/") {
+				t.Fatalf("staging path leaked into source map: %q", source)
+			}
+		}
+		entrySource, err := filepath.Rel(filepath.Dir(filepath.Join(privateRoot, js)), filepath.Join(privateRoot, entry))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(strings.Join(parsed.Sources, "\n"), filepath.ToSlash(entrySource)) {
+			t.Fatalf("source map %v does not refer to entry as %q", parsed.Sources, entrySource)
+		}
+	}
+	if _, err := r.ReadByte(); !errors.Is(err, io.EOF) {
+		t.Fatalf("unexpected trailing protocol data: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(fixture, "dist")); !os.IsNotExist(err) {
+		t.Fatalf("worker wrote output files: %v", err)
+	}
+}
+
+func TestStockModeOutputParity(t *testing.T) {
+	fixture, err := os.MkdirTemp(".", "stock-fixture-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(fixture) })
+	root, err := filepath.Abs(fixture)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range []string{"src", "node_modules", "store/pkg"} {
+		if err := os.MkdirAll(filepath.Join(root, dir), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(root, "src/main.tsx"), []byte("import { value } from 'pkg'; const element = <div>{value}</div>; async function read() { return value; } console.log(element, read());\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "src/tsconfig.json"), []byte(`{"compilerOptions":{"jsx":"preserve"}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "store/pkg/index.js"), []byte("export const value = 42;\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("../store/pkg", filepath.Join(root, "node_modules/pkg")); err != nil {
+		t.Fatal(err)
+	}
+	entry, js, sourceMap := "src/main.tsx", "dist/app.js", "dist/app.js.map"
+	args := []string{"--entry=" + entry, "--js=" + js, "--map=" + sourceMap, "--mode=stock"}
+	resp := build(request{id: 40, args: args}, root)
+	if resp.id != 40 || resp.exit != 0 || resp.output != "" || resp.disk || resp.inline == nil {
+		t.Fatalf("stock mode failed: %+v", resp)
+	}
+	files, err := decodeInline(resp.inline)
+	if err != nil || len(files) != 2 {
+		t.Fatalf("invalid stock outputs: %v, %v", files, err)
+	}
+	want := api.Build(api.BuildOptions{
+		AbsWorkingDir: root, EntryPoints: []string{filepath.Join(root, entry)},
+		Outfile: filepath.Join(root, filepath.Base(js)), Bundle: true, Packages: api.PackagesDefault,
+		Platform: api.PlatformBrowser, Target: api.ES2015, PreserveSymlinks: false,
+		Sourcemap: api.SourceMapLinked, SourcesContent: api.SourcesContentExclude,
+		IgnoreAnnotations: true, TsconfigRaw: "{}", Write: false, LogLevel: api.LogLevelSilent,
+	})
+	if len(want.Errors) != 0 || len(want.Warnings) != 0 || len(want.OutputFiles) != 2 {
+		t.Fatalf("reference build had errors or warnings: errors=%+v warnings=%+v", want.Errors, want.Warnings)
+	}
+	for _, f := range want.OutputFiles {
+		name := js
+		if strings.HasSuffix(f.Path, ".map") {
+			name = sourceMap
+		}
+		if !bytes.Equal(files[name], f.Contents) {
+			t.Fatalf("stock output %s differs from esbuild API", name)
+		}
+	}
+	if !bytes.Contains(files[js], []byte("sourceMappingURL=app.js.map")) ||
+		!bytes.Contains(files[js], []byte("42")) || !bytes.Contains(files[js], []byte("React.createElement")) ||
+		bytes.Contains(files[js], []byte("async function read")) {
+		t.Fatalf("stock defaults were not applied: %s", files[js])
+	}
+	var parsed struct {
+		Sources        []string `json:"sources"`
+		SourcesContent []string `json:"sourcesContent"`
+	}
+	if err := json.Unmarshal(files[sourceMap], &parsed); err != nil || parsed.SourcesContent != nil {
+		t.Fatalf("stock map must exclude sourcesContent: %+v, %v", parsed, err)
+	}
+	if len(parsed.Sources) == 0 {
+		t.Fatal("stock map has no sources")
+	}
+	for _, source := range parsed.Sources {
+		if strings.HasPrefix(source, "../") || strings.Contains(source, "/inputs/") {
+			t.Fatalf("stock map leaks a private staging path: %q", source)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(root, "dist")); !os.IsNotExist(err) {
+		t.Fatalf("stock mode wrote output files: %v", err)
+	}
+}
+
+func TestWarningsFailClosedAndWorkerRecovers(t *testing.T) {
+	fixture, err := os.MkdirTemp(".", "warning-fixture-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(fixture) })
+	root, err := filepath.Abs(fixture)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "warning.js"), []byte("console.log({x: 1, x: 2});\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "clean.js"), []byte("console.log(42);\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range []string{"normal", "stock"} {
+		t.Run(mode, func(t *testing.T) {
+			args := []string{"--js=dist/app.js", "--map=dist/app.js.map"}
+			if mode == "stock" {
+				args = append(args, "--mode=stock")
+			}
+			warningArgs := append([]string{"--entry=warning.js"}, args...)
+			var requests bytes.Buffer
+			for _, data := range [][]byte{
+				requestBytes(50, warningArgs...),
+				requestBytes(51, append([]string{"--entry=clean.js"}, args...)...),
+			} {
+				if err := writeFrame(&requests, data); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var output bytes.Buffer
+			if err := serve(&requests, &output, root); err != nil {
+				t.Fatal(err)
+			}
+			r := bufio.NewReader(&output)
+			frame, err := readFrame(r)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp, err := decodeResponse(frame)
+			if err != nil || resp.id != 50 || resp.exit != 1 || resp.inline != nil || resp.disk ||
+				!strings.Contains(resp.output, "[WARNING]") || !strings.Contains(resp.output, "Duplicate key \"x\"") ||
+				!strings.Contains(resp.output, "warning.js") {
+				t.Fatalf("warning was not reported as failure: %+v, %v", resp, err)
+			}
+			frame, err = readFrame(r)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp, err = decodeResponse(frame)
+			if err != nil || resp.id != 51 || resp.exit != 0 || resp.output != "" || resp.inline == nil || resp.disk {
+				t.Fatalf("worker did not recover after warning: %+v, %v", resp, err)
+			}
+			if _, err := decodeInline(resp.inline); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Stat(filepath.Join(root, "dist")); !os.IsNotExist(err) {
+				t.Fatalf("worker wrote outputs despite Write:false: %v", err)
+			}
+		})
+	}
+}
+
+func TestInvalidRequestsAndResponses(t *testing.T) {
+	base := []string{"--entry=src/a.js", "--js=out/a.js", "--map=out/a.js.map"}
+	cases := []struct {
+		name string
+		data []byte
+	}{
+		{"unknown arg", requestBytes(7, append(base, "--extra=x")...)},
+		{"duplicate arg", requestBytes(7, append(base, base[1])...)},
+		{"outside path", requestBytes(7, "--entry=../src/a.js", base[1], base[2])},
+		{"absolute path", requestBytes(7, base[0], "--js=/tmp/a.js", base[2])},
+		{"non-normalized", requestBytes(7, "--entry=src/./a.js", base[1], base[2])},
+		{"duplicate output", requestBytes(7, base[0], base[1], "--map=out/a.js")},
+		{"overlapping output", requestBytes(7, base[0], "--js=out/a.js", "--map=out/a.js/map")},
+		{"tree output outside root", requestBytes(7, base[0], base[1], base[2], "--tree=elsewhere")},
+		{"tree metrics outside root", requestBytes(7, base[0], base[1], base[2], "--tree=out", "--metrics=elsewhere/meta.json")},
+		{"tree traversal", requestBytes(7, base[0], base[1], base[2], "--tree=out/../elsewhere")},
+		{"unknown mode", requestBytes(7, append(base, "--mode=browser")...)},
+		{"duplicate mode", requestBytes(7, append(base, "--mode=stock", "--mode=stock")...)},
+		{"unsupported stock flag", requestBytes(7, append(base, "--mode=stock", "--platform=browser")...)},
+		{"misnamed linked map", requestBytes(7, base[0], base[1], "--map=out/other.js.map", "--mode=stock")},
+		{"stock metrics", requestBytes(7, append(base, "--metrics=out/metrics.json", "--mode=stock")...)},
+		{"stock tree", requestBytes(7, append(base, "--tree=out", "--mode=stock")...)},
+		{"malformed protobuf", append(requestBytes(7, base...), 10, 9)},
+		{"unknown field", append(requestBytes(7, base...), 64, 0)},
+		{"duplicate id", appendInt(requestBytes(7, base...), 3, 8)},
+		{"malformed namespace", appendBytes(requestBytes(7, base...), 7, []byte{18, 4, 10})},
+		{"duplicate namespace", appendBytes(appendBytes(requestBytes(7, base...), 7, nil), 7, nil)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var output bytes.Buffer
+			if err := serve(bytes.NewReader(frameBytes(tc.data)), &output, "."); err != nil {
+				t.Fatal(err)
+			}
+			frame, err := readFrame(bufio.NewReader(&output))
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp, err := decodeResponse(frame)
+			if err != nil || resp.id != 7 || resp.exit != 1 || resp.output == "" || resp.inline != nil || resp.disk {
+				t.Fatalf("bad error response: %+v, %v", resp, err)
+			}
+		})
+	}
+	for _, bad := range [][]byte{{0x80}, {0x80, 0x80, 0x80, 0x80, 0x10}, {5, 1}} {
+		var output bytes.Buffer
+		if err := serve(bytes.NewReader(bad), &output, "."); err == nil || output.Len() != 0 {
+			t.Fatalf("bad outer frame accepted: %x (%v)", bad, err)
+		}
+	}
+	for _, bad := range [][]byte{{0x80}, {3, 1}} {
+		if _, err := readFrame(bufio.NewReader(bytes.NewReader(bad))); err == nil {
+			t.Fatalf("invalid frame accepted: %x", bad)
+		}
+	}
+	for _, bad := range [][]byte{
+		nil,
+		appendInt(encodeResponse(response{id: 1}), 1, 2),
+		appendBytes(appendBytes(encodeResponse(response{id: 1}), 5, []byte("a")), 5, []byte("b")),
+		append(encodeResponse(response{id: 1}), 42, 9),
+		appendInt(encodeResponse(response{id: 1}), 10, 0),
+		appendInt(encodeResponse(response{id: 1, disk: true}), 10, 1),
+		encodeResponse(response{id: 1, disk: true, inline: []byte{1}}),
+	} {
+		if _, err := decodeResponse(bad); err == nil {
+			t.Fatalf("malformed response accepted: %x", bad)
+		}
+	}
+}
+
+func diskFixture(t *testing.T) (string, string) {
+	t.Helper()
+	fixture, err := os.MkdirTemp(".", "large-fixture-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(fixture) })
+	root, err := filepath.Abs(fixture)
+	if err != nil {
+		t.Fatal(err)
+	}
+	input := filepath.Join(root, "inputs")
+	cwd := filepath.Join(root, "execroot", "_main")
+	for _, dir := range []string{input, cwd} {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	previous, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(cwd); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(previous) })
+	return root, input
+}
+
+func TestOversizeDiskOutputsAndRecovery(t *testing.T) {
+	root, input := diskFixture(t)
+	if err := os.WriteFile(filepath.Join(input, "main.js"), []byte("console.log('"+strings.Repeat("x", maxInlineBytes)+"');"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(input, "small.js"), []byte("console.log(42);"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"--entry=main.js", "--js=dist/main.js", "--map=dist/main.js.map", "--metrics=dist/meta.json"}
+	var requests bytes.Buffer
+	for _, data := range [][]byte{requestBytes(23, args...), requestBytes(24, "--entry=small.js", "--js=dist/small.js", "--map=dist/small.js.map")} {
+		if err := writeFrame(&requests, data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var responses bytes.Buffer
+	if err := serve(&requests, &responses, input); err != nil {
+		t.Fatal(err)
+	}
+	r := bufio.NewReader(&responses)
+	frame, err := readFrame(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := decodeResponse(frame)
+	if err != nil || resp.id != 23 || resp.exit != 0 || !resp.disk || resp.inline != nil || resp.output != "" {
+		t.Fatalf("expected disk-only success: %+v, %v", resp, err)
+	}
+	if !bytes.Contains(frame, []byte{80, 1}) {
+		t.Fatalf("missing field 10 wire tag 80: %x", frame)
+	}
+	for _, name := range []string{"dist/main.js", "dist/main.js.map", "dist/meta.json"} {
+		path := filepath.Join(root, "out", name)
+		info, err := os.Lstat(path)
+		if err != nil || !info.Mode().IsRegular() {
+			t.Fatalf("missing regular output %s: %v", path, err)
+		}
+		if contents, err := os.ReadFile(path); err != nil || len(contents) == 0 {
+			t.Fatalf("empty output %s: %v", path, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(root, "out", "dist", "small.js")); !os.IsNotExist(err) {
+		t.Fatalf("small output unexpectedly on disk: %v", err)
+	}
+	frame, err = readFrame(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err = decodeResponse(frame)
+	if err != nil || resp.id != 24 || resp.exit != 0 || resp.disk || resp.inline == nil {
+		t.Fatalf("worker did not recover for inline request: %+v, %v", resp, err)
+	}
+	if _, err := decodeInline(resp.inline); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.ReadByte(); !errors.Is(err, io.EOF) {
+		t.Fatalf("extra response: %v", err)
+	}
+}
+
+func TestSmallTreeOutputUsesConfinedDiskResponse(t *testing.T) {
+	root, input := diskFixture(t)
+	if err := os.WriteFile(filepath.Join(input, "main.js"), []byte("console.log('tree');\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	args := []string{
+		"--entry=main.js", "--tree=dist.bundle", "--js=dist.bundle/assets/main.js",
+		"--map=dist.bundle/assets/main.js.map", "--metrics=dist.bundle/reports/metrics.json",
+	}
+	resp := build(request{id: 31, args: args}, input)
+	if resp.id != 31 || resp.exit != 0 || !resp.disk || resp.inline != nil || resp.output != "" {
+		t.Fatalf("tree output did not use disk response: %+v", resp)
+	}
+	tree := filepath.Join(root, "out", "dist.bundle")
+	for _, name := range []string{"assets/main.js", "assets/main.js.map", "reports/metrics.json"} {
+		file := filepath.Join(tree, name)
+		info, err := os.Lstat(file)
+		if err != nil || !info.Mode().IsRegular() {
+			t.Fatalf("missing regular tree file %s: %v", file, err)
+		}
+		if content, err := os.ReadFile(file); err != nil || len(content) == 0 {
+			t.Fatalf("empty tree file %s: %v", file, err)
+		}
+	}
+	if entries, err := os.ReadDir(filepath.Join(root, "out")); err != nil || len(entries) != 1 || entries[0].Name() != "dist.bundle" {
+		t.Fatalf("unexpected output outside tree: %v, %v", entries, err)
+	}
+}
+
+func TestDiskOutputConfinementAndRollback(t *testing.T) {
+	for _, tc := range []struct {
+		name, bad string
+		setup     func(t *testing.T, root string)
+	}{
+		{"symlink parent", "dist/link/bad.map", func(t *testing.T, root string) {
+			if err := os.MkdirAll(filepath.Join(root, "out", "dist"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(root, filepath.Join(root, "out", "dist", "link")); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"symlink output root", "dist/bad.map", func(t *testing.T, root string) {
+			if err := os.Mkdir(filepath.Join(root, "outside"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(filepath.Join(root, "outside"), filepath.Join(root, "out")); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"symlink leaf", "dist/bad.map", func(t *testing.T, root string) {
+			if err := os.MkdirAll(filepath.Join(root, "out", "dist"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(filepath.Join(root, "outside"), filepath.Join(root, "out", "dist", "bad.map")); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"existing leaf", "dist/bad.map", func(t *testing.T, root string) {
+			if err := os.MkdirAll(filepath.Join(root, "out", "dist"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(root, "out", "dist", "bad.map"), []byte("keep"), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"traversal", "../bad.map", func(t *testing.T, root string) {}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root, input := diskFixture(t)
+			tc.setup(t, root)
+			names := []string{"dist/good.js", tc.bad}
+			outputs := map[string][]byte{names[0]: []byte("ok"), names[1]: []byte("bad")}
+			if err := writeDiskOutputs(input, outputs, names); err == nil {
+				t.Fatal("unsafe output accepted")
+			}
+			if _, err := os.Lstat(filepath.Join(root, "out", names[0])); !os.IsNotExist(err) {
+				t.Fatalf("partial output left behind: %v", err)
+			}
+			if _, err := os.Lstat(filepath.Join(root, "outside", "dist", "good.js")); !os.IsNotExist(err) {
+				t.Fatalf("wrote outside output root: %v", err)
+			}
+			if tc.name == "existing leaf" {
+				contents, err := os.ReadFile(filepath.Join(root, "out", "dist", "bad.map"))
+				if err != nil || string(contents) != "keep" {
+					t.Fatalf("existing output changed: %q, %v", contents, err)
+				}
+			}
+			if tc.name != "symlink output root" {
+				if err := writeDiskOutputs(input, map[string][]byte{"dist/retry.js": []byte("ok")}, []string{"dist/retry.js"}); err != nil {
+					t.Fatalf("worker failed to recover: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func TestDiskOutputsRespectUmask(t *testing.T) {
+	root, input := diskFixture(t)
+	previous := unix.Umask(0077)
+	defer unix.Umask(previous)
+	if err := writeDiskOutputs(input, map[string][]byte{"dist/app.js": []byte("ok")}, []string{"dist/app.js"}); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(filepath.Join(root, "out", "dist", "app.js"))
+	if err != nil || info.Mode().Perm() != 0600 {
+		t.Fatalf("disk output ignored umask: %v, %v", info, err)
+	}
+}
+
+func TestStartupAndSymlinkRejection(t *testing.T) {
+	for _, args := range [][]string{{"--persistent_worker"}, {"--private-input-root=/tmp", "--persistent_worker"}, {"--private-input-root=../x/../y", "--persistent_worker"}, {"--private-input-root=.", "--persistent_worker", "--other"}} {
+		if _, err := parseStartup(args); err == nil {
+			t.Fatalf("accepted invalid startup args: %v", args)
+		}
+	}
+	fixture, err := os.MkdirTemp(".", "symlink-fixture-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(fixture) })
+	if err := os.Symlink("/etc/passwd", filepath.Join(fixture, "main.js")); err != nil {
+		t.Fatal(err)
+	}
+	resp := build(request{id: 2, args: []string{"--entry=main.js", "--js=out/main.js", "--map=out/main.js.map"}}, fixture)
+	if resp.exit != 1 || resp.inline != nil || !strings.Contains(resp.output, "symlink") {
+		t.Fatalf("unsafe symlink was not rejected: %+v", resp)
+	}
+	if err := os.Remove(filepath.Join(fixture, "main.js")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(fixture, "real.js"), []byte("import { x } from './alias/entry.js'; console.log(x);\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(fixture, "value.js"), []byte("export const x = 1;\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("real.js", filepath.Join(fixture, "main.js")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(fixture, "pkg"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("pkg", filepath.Join(fixture, "alias")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("../value.js", filepath.Join(fixture, "pkg", "entry.js")); err != nil {
+		t.Fatal(err)
+	}
+	root, err := filepath.Abs(fixture)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp = build(request{id: 3, args: []string{"--entry=main.js", "--js=out/main.js", "--map=out/main.js.map"}}, root)
+	if resp.exit != 0 {
+		t.Fatalf("contained symlink was rejected: %s", resp.output)
+	}
+	if err := resolveStagedLink(root, filepath.Join(root, "alias")); err != nil {
+		t.Fatalf("contained directory symlink was rejected: %v", err)
+	}
+	if err := resolveStagedLink(root, filepath.Join(root, "pkg", "entry.js")); err != nil {
+		t.Fatalf("contained relative symlink was rejected: %v", err)
+	}
+	if err := os.Symlink("escape", filepath.Join(fixture, "nested")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("../../outside", filepath.Join(fixture, "escape")); err != nil {
+		t.Fatal(err)
+	}
+	resp = build(request{id: 4, args: []string{"--entry=main.js", "--js=out/main.js", "--map=out/main.js.map"}}, root)
+	if resp.exit != 1 || resp.inline != nil || !strings.Contains(resp.output, "symlink") {
+		t.Fatalf("chained escape was not rejected: %+v", resp)
+	}
+}
+
+func TestUnusedSymlinkRetargetedBetweenRequestsIsRejected(t *testing.T) {
+	fixture, err := os.MkdirTemp(".", "retarget-fixture-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(fixture) })
+	root, err := filepath.Abs(fixture)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "main.js"), []byte("console.log(1);\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "safe.js"), []byte("console.log(2);\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(root, "unused.js")
+	if err := os.Symlink("safe.js", link); err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"--entry=main.js", "--js=out/main.js", "--map=out/main.js.map"}
+	if first := build(request{id: 1, args: args}, root); first.exit != 0 {
+		t.Fatalf("contained first request failed: %s", first.output)
+	}
+	if err := os.Remove(link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/etc/passwd", link); err != nil {
+		t.Fatal(err)
+	}
+	second := build(request{id: 2, args: args}, root)
+	if second.exit != 1 || second.inline != nil || second.disk || !strings.Contains(second.output, "symlink") {
+		t.Fatalf("unused retargeted symlink escaped: %+v", second)
+	}
+}
+
+func TestPrivateRootRelativeToWorkerDirectory(t *testing.T) {
+	fixture, err := os.MkdirTemp(".", "startup-fixture-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(fixture) })
+	workerDir := filepath.Join(fixture, "workspace", "worker")
+	inputs := filepath.Join(fixture, "inputs")
+	for _, dir := range []string{workerDir, inputs} {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want, err := filepath.Abs(inputs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(workerDir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(old) })
+	root, err := parseStartup([]string{"--private-input-root=../../inputs", "--persistent_worker"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if root != want {
+		t.Fatalf("private input root = %q, want %q", root, want)
+	}
+}

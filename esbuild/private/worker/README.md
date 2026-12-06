@@ -1,0 +1,33 @@
+# Experimental esbuild 0.19.9 clone-private worker
+
+This is experimental source for a standalone Go prototype, not a registered
+Bazel toolchain or an opt-in rule implementation. The implementation and its
+[tests](worker_test.go) are in this nested Go module, alongside pinned
+[dependencies](go.mod) and [module checksums](go.sum). It adds no Go dependencies
+to the root `MODULE.bazel` and changes no default actions.
+
+The worker accepts Bazel's length-delimited protobuf worker protocol. Its
+`--mode=stock` profile covers a single bundled browser/ES2015 JS entry and an
+adjacent linked `.js.map` with esbuild 0.19.9 defaults. Startup requires
+`--private-input-root=../../inputs --persistent_worker` in the private
+`execroot/_main` directory. A request names one `--entry`, one `--js`, one
+`--map` and `--mode=stock`. It rejects other stock-profile options and output
+layouts. The Go API builds synchronously without starting an esbuild service
+child. Small outputs are returned inline; larger outputs require patched Bazel
+support for `clone_private_direct_file_outputs` and a confined private `out/`
+directory. It is not a general replacement for the released JS launcher:
+custom config/tsconfig, plugins (including the JS sandbox plugin), CSS, minify,
+splitting, and other options are unsupported. Warnings fail the worker request.
+Each request walks the entire private input tree to reject escaping symlinks;
+that work grows with the staged tree size. No large-input speedup is established.
+Keep this fail-closed check; benchmark and test scaling on representative large
+JS trees before making performance claims.
+
+For local source checks, use Go 1.23 and run `CGO_ENABLED=0 go test ./...` from
+this directory. The [PR-only workflow](../../../.github/workflows/esbuild-worker-pr.yaml)
+also cross-builds Darwin arm64 and amd64 with CGO disabled. Its downloadable
+Actions artifacts are **untrusted test outputs**, not release assets: no native
+execution of those cross-built files,
+upstream provenance attestation, or amd64 macOS validation is supplied here.
+Do not publish, pin as a distribution binary, or enable the worker in a
+toolchain solely because this workflow passes.

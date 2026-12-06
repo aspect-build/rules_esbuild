@@ -1,0 +1,73 @@
+name: esbuild worker source checks (untrusted PR artifacts)
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/esbuild-worker-pr.yaml
+      - esbuild/private/worker/**
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: esbuild/private/worker
+    env:
+      CGO_ENABLED: '0'
+      GOTOOLCHAIN: local
+      GOFLAGS: -mod=readonly
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version: '1.23.12'
+          cache: false
+      - run: go test -count=1 ./...
+
+  cross-build:
+    needs: test
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [arm64, amd64]
+    defaults:
+      run:
+        working-directory: esbuild/private/worker
+    env:
+      CGO_ENABLED: '0'
+      GOTOOLCHAIN: local
+      GOFLAGS: -mod=readonly
+      GOOS: darwin
+      GOARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version: '1.23.12'
+          cache: false
+      - name: Cross-build and record metadata
+        run: |
+          mkdir -p "$RUNNER_TEMP/esbuild-worker"
+          go build -trimpath -buildvcs=false -o "$RUNNER_TEMP/esbuild-worker/esbuild_worker_bin" .
+          cd "$RUNNER_TEMP/esbuild-worker"
+          file esbuild_worker_bin
+          sha256sum esbuild_worker_bin > esbuild_worker_bin.sha256
+          go version -m esbuild_worker_bin > esbuild_worker_bin.buildinfo.txt
+          grep -Fq 'GOOS=darwin' esbuild_worker_bin.buildinfo.txt
+          grep -Fq "GOARCH=$GOARCH" esbuild_worker_bin.buildinfo.txt
+          grep -Fq 'CGO_ENABLED=0' esbuild_worker_bin.buildinfo.txt
+          cat esbuild_worker_bin.sha256 esbuild_worker_bin.buildinfo.txt
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: untrusted-esbuild-worker-darwin-${{ matrix.arch }}
+          path: ${{ runner.temp }}/esbuild-worker/
+          if-no-files-found: error
+          retention-days: 3
