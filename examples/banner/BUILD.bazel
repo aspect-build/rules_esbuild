@@ -11,6 +11,8 @@ esbuild(
         },
     },
     entry_point = "main.js",
+    # These goldens are unminified, whatever the --compilation_mode.
+    minify = False,
 )
 
 esbuild(
@@ -21,6 +23,8 @@ esbuild(
         },
     },
     entry_point = "main.js",
+    # These goldens are unminified, whatever the --compilation_mode.
+    minify = False,
 )
 
 esbuild(
@@ -31,6 +35,8 @@ esbuild(
         },
     },
     entry_point = "main.js",
+    # These goldens are unminified, whatever the --compilation_mode.
+    minify = False,
 )
 
 # Make sed replacements for consistency on different platform

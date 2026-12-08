@@ -1,7 +1,8 @@
 load("@aspect_rules_esbuild//esbuild:defs.bzl", "esbuild")
 load("@bazel_skylib//rules:build_test.bzl", "build_test")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
-load(":asserts.bzl", "assert_contains")
+load(":asserts.bzl", "assert_contains", "assert_not_contains")
+load(":compilation_mode.bzl", "with_compilation_mode")
 
 esbuild(
     name = "lib",
@@ -57,4 +58,99 @@ sh_test(
     data = [
         ":lib",
     ],
+)
+
+# Unminified bundles keep the "// <path>" comment esbuild emits per input file.
+_SRCS = [
+    "main.js",
+    "name.js",
+]
+
+# minify is unset: follows --compilation_mode
+esbuild(
+    name = "minify_default",
+    srcs = _SRCS,
+    entry_point = "main.js",
+    sourcemap = False,
+)
+
+esbuild(
+    name = "minify_always",
+    srcs = _SRCS,
+    entry_point = "main.js",
+    minify = True,
+    sourcemap = False,
+)
+
+esbuild(
+    name = "minify_never",
+    srcs = _SRCS,
+    entry_point = "main.js",
+    minify = False,
+    sourcemap = False,
+)
+
+[
+    with_compilation_mode(
+        name = "minify_%s_%s" % (target, mode),
+        mode = mode,
+        target = ":minify_%s" % target,
+    )
+    for target in [
+        "default",
+        "always",
+        "never",
+    ]
+    for mode in [
+        "fastbuild",
+        "opt",
+    ]
+]
+
+build_test(
+    name = "minify_build_test",
+    targets = [
+        ":minify_default",
+        ":minify_always",
+        ":minify_never",
+    ],
+)
+
+# minify unset: only -c opt minifies
+assert_contains(
+    name = "minify_default_fastbuild_is_not_minified_test",
+    actual = ":minify_default_fastbuild",
+    expected = "// examples/main.js",
+)
+
+assert_not_contains(
+    name = "minify_default_opt_is_minified_test",
+    actual = ":minify_default_opt",
+    expected = "// examples/main.js",
+)
+
+# minify = True: always minified
+assert_not_contains(
+    name = "minify_always_fastbuild_is_minified_test",
+    actual = ":minify_always_fastbuild",
+    expected = "// examples/main.js",
+)
+
+assert_not_contains(
+    name = "minify_always_opt_is_minified_test",
+    actual = ":minify_always_opt",
+    expected = "// examples/main.js",
+)
+
+# minify = False: never minified, even with -c opt
+assert_contains(
+    name = "minify_never_fastbuild_is_not_minified_test",
+    actual = ":minify_never_fastbuild",
+    expected = "// examples/main.js",
+)
+
+assert_contains(
+    name = "minify_never_opt_is_not_minified_test",
+    actual = ":minify_never_opt",
+    expected = "// examples/main.js",
 )
