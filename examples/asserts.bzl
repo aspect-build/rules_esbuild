@@ -49,3 +49,35 @@ def assert_contains(name, actual, expected, file = None):
         args = args,
         data = [actual],
     )
+
+def assert_not_contains(name, actual, expected):
+    """Generates a test target which fails if a file contains the string.
+
+    Args:
+        name: target to create
+        actual: a file label
+        expected: a string which should not appear in the file
+    """
+
+    write_file(
+        name = "_" + name,
+        out = name + "_test.sh",
+        content = [
+            "#!/usr/bin/env bash",
+            "if [ ! -s \"$1\" ]; then",
+            "  echo \"expected a non-empty file at $1\" >&2",
+            "  exit 1",
+            "fi",
+            "if grep --fixed-strings '%s' \"$1\"; then" % expected,
+            "  echo \"unexpected '%s' found in $1\" >&2" % expected,
+            "  exit 1",
+            "fi",
+        ],
+    )
+
+    sh_test(
+        name = name,
+        srcs = [name + "_test.sh"],
+        args = ["$(rootpath %s)" % actual],
+        data = [actual],
+    )

@@ -20,7 +20,9 @@ def esbuild(name, output_dir = False, splitting = False, config = None, **kwargs
             In this case it is converted to json, and a config file is generated
             which exports the resulting object, e.g.
             `export default {...}`
-        **kwargs: All other args from `esbuild_bundle`
+        **kwargs: All other args from `esbuild_bundle`.
+            `minify` defaults to `None`, which minifies only when building with `--compilation_mode=opt`.
+            Set it to `True` or `False` to always or never minify.
     """
     srcs = kwargs.pop("srcs", [])
     deps = kwargs.pop("deps", [])
@@ -44,6 +46,15 @@ def esbuild(name, output_dir = False, splitting = False, config = None, **kwargs
         fail("output_dir expected to be a bool")
     if type(splitting) != "bool":
         fail("splitting expected to be a bool")
+
+    # minify = None follows --compilation_mode: minify only for `-c opt`.
+    minify = kwargs.pop("minify", None)
+    if minify == None:
+        minify = select({
+            Label("//esbuild/private:compilation_mode_opt"): True,
+            "//conditions:default": False,
+        })
+    kwargs.update([["minify", minify]])
 
     sourcemap = kwargs.pop("sourcemap", "linked")
     if sourcemap:

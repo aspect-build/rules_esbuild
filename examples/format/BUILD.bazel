@@ -16,6 +16,7 @@ FORMATS = [
         srcs = ["main.js"],
         entry_point = "main.js",
         format = format,
+        minify = False,
         sourcemap = "external",  # to easily diff against other files
     )
     for format in FORMATS
@@ -27,6 +28,8 @@ esbuild(
     srcs = ["main.js"],
     entry_points = ["main.js"],
     format = "cjs",
+    # These goldens are unminified, whatever the --compilation_mode.
+    minify = False,
     platform = "browser",
     sourcemap = "external",  # to easily diff against other files
 )
@@ -49,6 +52,8 @@ esbuild(
     srcs = ["main.js"],
     entry_point = "main.js",
     format = "cjs",
+    # These goldens are unminified, whatever the --compilation_mode.
+    minify = False,
     platform = "browser",
     sourcemap = "external",  # to easily diff against other files
 )
@@ -65,6 +70,8 @@ esbuild(
     srcs = ["main.js"],
     entry_point = "main.js",
     format = "cjs",
+    # These goldens are unminified, whatever the --compilation_mode.
+    minify = False,
     output_dir = True,
     platform = "browser",
     sourcemap = "external",  # to easily diff against other files

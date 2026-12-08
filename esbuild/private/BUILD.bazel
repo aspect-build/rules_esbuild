@@ -9,6 +9,12 @@ exports_files(
     visibility = ["//visibility:public"],
 )
 
+config_setting(
+    name = "compilation_mode_opt",
+    values = {"compilation_mode": "opt"},
+    visibility = ["//visibility:public"],
+)
+
 copy_to_bin(
     name = "empty-json",
     srcs = ["empty.json"],

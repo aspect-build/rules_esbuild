@@ -13,6 +13,8 @@ esbuild(
         ],
     },
     entry_point = "app.jsx",
+    # These goldens are unminified, whatever the --compilation_mode.
+    minify = False,
     output_css = "with_css.css",
 )
 

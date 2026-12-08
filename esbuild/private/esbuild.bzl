@@ -91,6 +91,9 @@ Removes whitespace, shortens identifieres and uses equivalent but shorter syntax
 
 Sets all --minify-* flags
 
+When using the `esbuild` macro, leaving this unset minifies only under `--compilation_mode=opt`.
+The `esbuild_bundle` rule itself does not minify unless this is `True`.
+
 See https://esbuild.github.io/api/#minify for more details
     """,
     ),
