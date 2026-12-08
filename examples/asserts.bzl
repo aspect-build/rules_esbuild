@@ -64,7 +64,11 @@ def assert_not_contains(name, actual, expected):
         out = name + "_test.sh",
         content = [
             "#!/usr/bin/env bash",
-            "if grep --fixed-strings '%s' $1; then" % expected,
+            "if [ ! -s \"$1\" ]; then",
+            "  echo \"expected a non-empty file at $1\" >&2",
+            "  exit 1",
+            "fi",
+            "if grep --fixed-strings '%s' \"$1\"; then" % expected,
             "  echo \"unexpected '%s' found in $1\" >&2" % expected,
             "  exit 1",
             "fi",

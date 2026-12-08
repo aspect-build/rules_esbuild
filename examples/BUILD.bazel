@@ -107,15 +107,6 @@ esbuild(
     ]
 ]
 
-build_test(
-    name = "minify_build_test",
-    targets = [
-        ":minify_default",
-        ":minify_always",
-        ":minify_never",
-    ],
-)
-
 # minify unset: only -c opt minifies
 assert_contains(
     name = "minify_default_fastbuild_is_not_minified_test",
