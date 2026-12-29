@@ -6,6 +6,25 @@ load("@bazel_lib//lib:copy_to_bin.bzl", "COPY_FILE_TO_BIN_TOOLCHAINS", "copy_fil
 load("@bazel_lib//lib:expand_make_vars.bzl", "expand_variables")
 load(":helpers.bzl", "LauncherKindInfo", "desugar_entry_point_names", "write_args_file")
 
+def _declare_native_service(toolinfo, action_kwargs):
+    if len(toolinfo.tool_files) != 1:
+        return
+    service = toolinfo.tool_files[0]
+    if service.is_directory or not service.is_source or not service.short_path.startswith("../"):
+        return
+    relative_path = service.short_path[3:]
+    parts = relative_path.split("/")
+    if len(parts) < 2 or "" in parts or "." in parts or ".." in parts:
+        return
+    expected = "external/" + relative_path
+    if service.path != expected or toolinfo.target_tool_path != expected:
+        return
+
+    # The launcher starts this existing input as a subprocess. A compatible
+    # Darwin sandbox can reuse a verified private executable for this tool.
+    action_kwargs["tools"] = [service]
+    action_kwargs["execution_requirements"]["supports-darwin-clone-native-service"] = expected
+
 _ATTRS = {
     "args_file": attr.label(
         allow_single_file = True,
@@ -416,6 +435,8 @@ def _esbuild_impl(ctx):
         toolchain = "@aspect_rules_esbuild//esbuild:toolchain_type",
     )
     if launcher_is_js_binary:
+        _declare_native_service(esbuild_toolinfo, action_kwargs)
+
         # run_binary_action() invokes the js_binary launcher in a path-mapping-friendly way.
         js_binary_lib.run_binary_action(ctx, **action_kwargs)
     else:
