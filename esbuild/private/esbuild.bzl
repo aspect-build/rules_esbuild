@@ -19,6 +19,7 @@ def _declare_native_service(toolinfo, action_kwargs):
     expected = "external/" + relative_path
     if service.path != expected or toolinfo.target_tool_path != expected:
         return
+
     # The launcher starts this existing input as a subprocess. A compatible
     # Darwin sandbox can reuse a verified private executable for this tool.
     action_kwargs["tools"] = [service]
@@ -435,6 +436,7 @@ def _esbuild_impl(ctx):
     )
     if launcher_is_js_binary:
         _declare_native_service(esbuild_toolinfo, action_kwargs)
+
         # run_binary_action() invokes the js_binary launcher in a path-mapping-friendly way.
         js_binary_lib.run_binary_action(ctx, **action_kwargs)
     else:
